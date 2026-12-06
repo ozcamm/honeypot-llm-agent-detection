@@ -1,0 +1,17 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests (parser, rule flow, threshold selection)
+        run: PYTHONPATH=src/ayristirici python -m unittest discover -s tests -v
+      - name: Lint (syntax)
+        run: python -m py_compile src/ayristirici/*.py src/bot/bot.py src/ajan/ajan.py benchmarks/compute_results.py
+      - name: Reproduce tables
+        run: |
+          if [ -f data/oturumlar-maskeli.csv ]; then bash benchmarks/reproduce.sh; fi

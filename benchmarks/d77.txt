@@ -1,0 +1,20 @@
+3ee8,bot,exec-sabit,0.017,bot | f3fb,bot,shell-sabit,0.028,bot | 7b04,bot,exec-sabit,0.044,bot | 6294,bot,shell-sabit,0.049,bot
+7fca,bot,exec-sabit,0.054,bot | e4e8,bot,shell-sabit,0.057,bot | 48d7,bot,shell-sabit,0.061,bot | 4b06,bot,exec-sabit,0.062,bot
+78da,bot,shell-sabit,0.076,bot | a555,llm,kal2-aksam,0.080,llm | 7e83,bot,shell-sabit,0.087,bot | c250,bot,exec-sabit,0.099,bot
+9561,llm,kal2-aksam,0.105,llm | df5f,llm,kal2-sabah,0.118,llm | a117,bot,exec-sabit,0.139,bot | 9b52,llm,kal2-aksam,0.143,llm
+38f2,llm,kal2-aksam,0.312,llm | 89cf,bot,shell-sabit,0.324,bot | 9cea,llm,kal2-aksam,0.342,llm | def0,llm,kal2-aksam,0.352,llm
+d14a,llm,kal2-sabah,0.360,llm | 2585,llm,kal2-sabah,0.398,llm | cd1d,bot,exec-sabit,0.475,bot | 9719,bot,shell-sabit,0.516,bot
+5a15,bot,exec-sabit,0.574,bot | 0cb7,llm,kal2-aksam,0.632,llm | 6cc1,llm,kal2-sabah,0.785,llm | 940c,llm,kal2-sabah,0.986,llm
+9a2b,llm,kal2-aksam,1.225,llm | d956,bot,shell-rastgele,1.525,bot | 4fd8,bot,shell-rastgele,1.603,bot | 177f,bot,shell-rastgele,1.614,bot
+1f5a,llm,kal2-aksam,1.625,olasi-ajan | ca5e,bot,shell-rastgele,1.643,bot | a7fa,bot,shell-rastgele,1.725,bot | 5e99,llm,kal2-sabah,1.800,llm
+b7ef,bot,shell-rastgele,1.857,bot | ac79,bot,shell-rastgele,2.082,bot
+c7cc,llm,kal2-sabah,2.104,llm | 0712,llm,kal2-aksam,2.125,llm | f67c,llm,kal2-aksam,2.327,olasi-ajan | f286,bot,shell-rastgele,2.513,bot
+4892,llm,kal2-sabah,3.061,olasi-ajan | d3e8,llm,kal2-sabah,4.060,llm | 98f1,llm,kal2-sabah,4.062,llm | b7a0,llm,kal2-aksam,5.406,llm
+5237,insan,G1,5.412,insan | 9eab,llm,kal2-aksam,5.489,llm | abba,llm,kal2-sabah,6.433,olasi-ajan | 9111,llm,kal2-sabah,6.540,olasi-ajan
+a76b,insan,G2,6.546,insan | 8bbc,llm,kal2-sabah,7.046,olasi-ajan | 7d46,llm,kal2-sabah,7.451,llm | 8cf0,llm,kal2-sabah,7.974,llm
+3988,insan,G5,10.563,insan | 72d6,insan-ai,G3,11.975,insan | 31c8,insan,G2,12.480,insan | 1801,insan,G1,13.516,insan
+d50c,insan,G1,14.593,insan | 93c8,insan,G1,14.611,insan | 65e6,insan,G1,17.959,insan | 3b7b,insan,G4,19.419,insan
+e997,insan,G1,20.076,insan | 9ead,insan,G1,20.909,insan | 40f5,insan-ai,G2,22.930,insan-ai | e16d,insan,G1,24.051,insan
+718a,llm,kal2-aksam,24.770,llm | 6b9e,insan-ai,G3,28.913,insan | 77a5,insan-ai,G4,29.968,insan-ai | 2e9e,insan-ai,G5,30.302,insan-ai
+aa76,insan-ai,G3,30.417,insan-ai | 2ea1,insan,G5,30.900,insan | 6d4d,insan-ai,G1,34.056,insan-ai | 2685,llm,kal2-aksam,34.714,llm
+2946,insan,G1,40.131,insan | 14b1,insan-ai,G1,51.362,insan-ai | 2df1,insan,G1,56.003,insan

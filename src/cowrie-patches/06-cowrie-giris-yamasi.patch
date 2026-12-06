@@ -1,0 +1,688 @@
+diff --git a/src/cowrie/commands/cut.py b/src/cowrie/commands/cut.py
+index 77b335f1..b4fd3352 100644
+--- a/src/cowrie/commands/cut.py
++++ b/src/cowrie/commands/cut.py
+@@ -2,150 +2,28 @@
+ #
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
+-# ABOUTME: Emulates the GNU cut command for the honeypot shell.
+-# ABOUTME: Supports field selection (-f), custom delimiters (-d), and suppress mode (-s).
++# ABOUTME: Emulates GNU cut (coreutils 9.1, Debian 12) for the honeypot shell:
++# ABOUTME: -b/-c byte positions, -f fields, -d, -s, -z, --complement, --output-delimiter.
++
++"""GNU cut, following coreutils 9.1 src/cut.c and src/set-fields.c: the
++list is sorted and merged, so selected input is written in the order it is
++read and exactly once; -c is the same as -b (bytes); the error messages and
++exit statuses are cut's own."""
+ 
+ from __future__ import annotations
+ 
+ import getopt
++import itertools
+ 
++from cowrie.shell import fs
+ from cowrie.shell.command import HoneyPotCommand
+ 
+ commands = {}
+ 
++INF = float("inf")
+ 
+-class Command_cut(HoneyPotCommand):
+-    """
+-    cut command
+-    """
+-
+-    consumes_stdin = True
+-
+-    def start(self) -> None:
+-        try:
+-            optlist, args = getopt.gnu_getopt(
+-                self.args, "d:f:b:c:s", ["help", "version", "delimiter=", "fields="]
+-            )
+-        except getopt.GetoptError as err:
+-            self.errorWrite(f"cut: invalid option -- '{err.opt}'\n")
+-            self.errorWrite("Try 'cut --help' for more information.\n")
+-            self.exit(1)
+-            return
+-
+-        delimiter = "\t"
+-        field_spec = None
+-        suppress = False
+-
+-        for opt, val in optlist:
+-            if opt == "--help":
+-                self.help()
+-                self.exit()
+-                return
+-            elif opt == "--version":
+-                self.write("cut (GNU coreutils) 8.30\n")
+-                self.exit()
+-                return
+-            elif opt in ("-d", "--delimiter"):
+-                delimiter = val
+-            elif opt in ("-f", "--fields"):
+-                field_spec = val
+-            elif opt == "-s":
+-                suppress = True
+-            elif opt in ("-b", "-c"):
+-                # Accept but don't implement byte/character mode
+-                field_spec = val
+-
+-        if field_spec is None:
+-            self.errorWrite(
+-                "cut: you must specify a list of bytes, characters, or fields\n"
+-            )
+-            self.errorWrite("Try 'cut --help' for more information.\n")
+-            self.exit(1)
+-            return
+-
+-        self.delimiter = delimiter
+-        self.field_spec = field_spec
+-        self.suppress = suppress
+-        try:
+-            self.field_indices = self._parse_field_spec(field_spec)
+-        except ValueError:
+-            self.errorWrite(f"cut: invalid field value '{field_spec}'\n")
+-            self.errorWrite("Try 'cut --help' for more information.\n")
+-            self.exit(1)
+-            return
+-
+-        if self.input_data:
+-            self._process(self.input_data)
+-            self.exit()
+-        elif args:
+-            for arg in args:
+-                pname = self.fs.resolve_path(arg, self.cwd)
+-                try:
+-                    contents = self.fs.file_contents(pname)
+-                    self._process(contents)
+-                except Exception:
+-                    self.errorWrite(f"cut: {arg}: No such file or directory\n")
+-                    self.exit_code = 1
+-            self.exit()
+-        # else: wait for stdin via lineReceived / CTRL-D
+-
+-    def _parse_field_spec(self, spec: str) -> list[tuple[int, int | None]]:
+-        """Parse a field specification like '1,3' or '2-4' or '1,3-' into ranges.
+-
+-        Returns a list of (start, end) tuples where indices are 0-based.
+-        end=None means 'to the end of the line'.
+-        """
+-        ranges: list[tuple[int, int | None]] = []
+-        for part in spec.split(","):
+-            if "-" in part:
+-                start_s, end_s = part.split("-", 1)
+-                start = int(start_s) - 1 if start_s else 0
+-                end: int | None = int(end_s) if end_s else None
+-                ranges.append((start, end))
+-            else:
+-                idx = int(part) - 1
+-                ranges.append((idx, idx + 1))
+-        return ranges
+-
+-    def _select_fields(self, fields: list[str]) -> list[str]:
+-        """Select fields based on the parsed field specification."""
+-        selected: list[str] = []
+-        for start, end in self.field_indices:
+-            if end is None:
+-                selected.extend(fields[start:])
+-            else:
+-                selected.extend(fields[start:end])
+-        return selected
+-
+-    def _process(self, data: bytes) -> None:
+-        lines = data.split(b"\n")
+-        if lines and lines[-1] == b"":
+-            lines.pop()
+-        for line in lines:
+-            line_str = line.decode("utf-8", errors="replace")
+-            if self.delimiter not in line_str:
+-                if not self.suppress:
+-                    self.write(line_str + "\n")
+-                continue
+-            fields = line_str.split(self.delimiter)
+-            selected = self._select_fields(fields)
+-            self.write(self.delimiter.join(selected) + "\n")
+-
+-    def lineReceived(self, line: str) -> None:
+-        self.protocol.events.dispatch(
+-            "cowrie.command.input",
+-            "INPUT (%(realm)s): %(input)s",
+-            realm="cut",
+-            input=line,
+-        )
+-        self._process(line.encode("utf-8"))
+-
+-    def eofReceived(self) -> None:
+-        self.exit()
+-
+-    def help(self) -> None:
+-        self.write(
+-            """Usage: cut OPTION... [FILE]...
++USAGE = """\
++Usage: cut OPTION... [FILE]...
+ Print selected parts of lines from each FILE to standard output.
+ 
+ With no FILE, or when FILE is -, read standard input.
+@@ -157,24 +35,271 @@ Mandatory arguments to long options are mandatory for short options too.
+   -f, --fields=LIST       select only these fields;  also print any line
+                             that contains no delimiter character, unless
+                             the -s option is specified
++  -n                      (ignored)
++      --complement        complement the set of selected bytes, characters
++                            or fields
+   -s, --only-delimited    do not print lines not containing delimiters
+-      --help     display this help and exit
+-      --version  output version information and exit
++      --output-delimiter=STRING  use STRING as the output delimiter
++                            the default is to use the input delimiter
++  -z, --zero-terminated    line delimiter is NUL, not newline
++      --help        display this help and exit
++      --version     output version information and exit
+ 
+ Use one, and only one of -b, -c or -f.  Each LIST is made up of one
+-range, or many ranges separated by commas.
+-
++range, or many ranges separated by commas.  Selected input is written
++in the same order that it is read, and is written exactly once.
+ Each range is one of:
++
+   N     N'th byte, character or field, counted from 1
+   N-    from N'th byte, character or field, to end of line
+   N-M   from N'th to M'th (included) byte, character or field
+   -M    from first to M'th (included) byte, character or field
+ 
+-GNU coreutils online help: <http://www.gnu.org/software/coreutils/>
+-Full documentation at: <http://www.gnu.org/software/coreutils/cut>
++GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
++Report any translation bugs to <https://translationproject.org/team/>
++Full documentation <https://www.gnu.org/software/coreutils/cut>
+ or available locally via: info '(coreutils) cut invocation'
+ """
++
++VERSION = """\
++cut (GNU coreutils) 9.1
++Copyright (C) 2022 Free Software Foundation, Inc.
++License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
++This is free software: you are free to change and redistribute it.
++There is NO WARRANTY, to the extent permitted by law.
++
++Written by David M. Ihnat, David MacKenzie, and Jim Meyering.
++"""
++
++TRY = "Try 'cut --help' for more information.\n"
++
++
++class CutError(Exception):
++    pass
++
++
++def set_fields(spec: str, pos: bool, complement: bool) -> list[tuple[int, float]]:
++    """set-fields.c set_fields: sorted, merged (lo, hi) ranges, 1-based."""
++    ranges: list[tuple[int, float]] = []
++    initial, value = 1, 0
++    lhs = rhs = dash = False
++    for ch in [*spec, ""]:
++        if ch == "-":
++            if dash:
++                raise CutError("invalid byte or character range" if pos else "invalid field range")
++            dash = True
++            if lhs and not value:
++                raise CutError("byte/character positions are numbered from 1" if pos
++                               else "fields are numbered from 1")
++            initial = value if lhs else 1
++            value = 0
++        elif ch in (",", " ", "\t", ""):
++            if dash:
++                dash = False
++                if not lhs and not rhs:
++                    raise CutError("invalid range with no endpoint: -")
++                if not rhs:
++                    ranges.append((initial, INF))
++                else:
++                    if value < initial:
++                        raise CutError("invalid decreasing range")
++                    ranges.append((initial, value))
++            else:
++                if value == 0:
++                    raise CutError("byte/character positions are numbered from 1" if pos
++                                   else "fields are numbered from 1")
++                ranges.append((value, value))
++            value = 0
++            lhs = rhs = False
++        elif ch.isascii() and ch.isdigit():
++            if dash:
++                rhs = True
++            else:
++                lhs = True
++            value = value * 10 + int(ch)
++        else:
++            rest = spec[spec.index(ch):] if ch in spec else ch
++            # gnulib quote(): curly quotes in a UTF-8 locale (LANG=C.UTF-8)
++            raise CutError(("invalid byte/character position \u2018%s\u2019" if pos
++                            else "invalid field value \u2018%s\u2019") % rest)
++    if not ranges:
++        raise CutError("missing list of byte/character positions" if pos
++                       else "missing list of fields")
++    ranges.sort()
++    merged: list[tuple[int, float]] = []
++    for lo, hi in ranges:
++        # Overlapping ranges merge; adjacent ones stay apart (cut -b puts
++        # an --output-delimiter between them).
++        if merged and lo <= merged[-1][1]:
++            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
++        else:
++            merged.append((lo, hi))
++    if complement:
++        comp: list[tuple[int, float]] = []
++        if merged[0][0] > 1:
++            comp.append((1, merged[0][0] - 1))
++        for prev, cur in itertools.pairwise(merged):
++            if prev[1] + 1 != cur[0]:
++                comp.append((int(prev[1]) + 1, cur[0] - 1))
++        if merged[-1][1] != INF:
++            comp.append((int(merged[-1][1]) + 1, INF))
++        merged = comp
++    return merged
++
++
++class Command_cut(HoneyPotCommand):
++    consumes_stdin = True
++
++    def start(self) -> None:
++        self.waiting = False
++        try:
++            ok = self.setup()
++        except CutError as e:
++            self.errorWrite(f"cut: {e}\n{TRY}")
++            self.exit(1)
++            return
++        if not ok:
++            self.exit()
++            return
++        if self.files:
++            for name in self.files:
++                data = self.read_name(name)
++                if data is not None:
++                    self.writeBytes(self.cut(data))
++            self.exit()
++            return
++        if self.input_data is not None:
++            self.writeBytes(self.cut(self.input_data))
++            self.exit()
++            return
++        self.waiting = True
++
++    def setup(self) -> bool:
++        try:
++            opts, self.files = getopt.gnu_getopt(
++                self.args, "b:c:d:f:nsz",
++                ["bytes=", "characters=", "delimiter=", "fields=", "only-delimited",
++                 "output-delimiter=", "zero-terminated", "complement", "help", "version"])
++        except getopt.GetoptError as e:
++            if "requires argument" in e.msg:
++                if len(e.opt) == 1:
++                    self.errorWrite(f"cut: option requires an argument -- '{e.opt}'\n")
++                else:
++                    self.errorWrite(f"cut: option '--{e.opt}' requires an argument\n")
++            elif len(e.opt) == 1:
++                self.errorWrite(f"cut: invalid option -- '{e.opt}'\n")
++            else:
++                self.errorWrite(f"cut: unrecognized option '--{e.opt}'\n")
++            self.errorWrite(TRY)
++            self.exit_code = 1
++            return False
++        spec = None
++        self.byte_mode = False
++        self.delim = b"\t"
++        delim_given = False
++        self.out_delim: bytes | None = None
++        self.suppress = False
++        self.line_delim = b"\n"
++        complement = False
++        for o, a in opts:
++            if o == "--help":
++                self.write(USAGE)
++                return False
++            if o == "--version":
++                self.write(VERSION)
++                return False
++            if o in ("-b", "-c", "--bytes", "--characters", "-f", "--fields"):
++                if spec is not None:
++                    raise CutError("only one list may be specified")
++                spec = a
++                if o not in ("-f", "--fields"):
++                    self.byte_mode = True
++            elif o in ("-d", "--delimiter"):
++                raw = a.encode("utf-8", "surrogateescape")
++                if len(raw) > 1:
++                    raise CutError("the delimiter must be a single character")
++                self.delim = raw or b"\0"
++                delim_given = True
++            elif o == "--output-delimiter":
++                self.out_delim = a.encode("utf-8", "surrogateescape") or b"\0"
++            elif o in ("-s", "--only-delimited"):
++                self.suppress = True
++            elif o in ("-z", "--zero-terminated"):
++                self.line_delim = b"\0"
++            elif o == "--complement":
++                complement = True
++        if spec is None:
++            raise CutError("you must specify a list of bytes, characters, or fields")
++        if self.byte_mode:
++            if delim_given:
++                raise CutError("an input delimiter may be specified only when operating on fields")
++            if self.suppress:
++                raise CutError("suppressing non-delimited lines makes sense\n"
++                               "\tonly when operating on fields")
++        self.ranges = set_fields(spec, self.byte_mode, complement)
++        return True
++
++    def read_name(self, name: str) -> bytes | None:
++        if name == "-":
++            return self.input_data or b""
++        path = self.fs.resolve_path(name, self.cwd)
++        try:
++            return self.fs.file_contents(path)
++        except fs.ReadDenied:
++            self.errorWrite(f"cut: {name}: Permission denied\n")
++        except IsADirectoryError:
++            self.errorWrite(f"cut: {name}: Is a directory\n")
++        except Exception:
++            self.errorWrite(f"cut: {name}: No such file or directory\n")
++        self.exit_code = 1
++        return None
++
++    def selected(self, k: int) -> bool:
++        return any(lo <= k <= hi for lo, hi in self.ranges)
++
++    def cut(self, data: bytes) -> bytes:
++        if not data:
++            return b""
++        lines = data.split(self.line_delim)
++        if lines[-1] == b"":
++            lines.pop()
++        out = bytearray()
++        for line in lines:
++            piece = self.cut_bytes(line) if self.byte_mode else self.cut_fields(line)
++            if piece is not None:
++                out += piece + self.line_delim
++        return bytes(out)
++
++    def cut_bytes(self, line: bytes) -> bytes:
++        out = bytearray()
++        starts = {lo for lo, _ in self.ranges}
++        printed = False
++        for k in range(1, len(line) + 1):
++            if self.selected(k):
++                if self.out_delim is not None and printed and k in starts:
++                    out += self.out_delim
++                printed = True
++                out.append(line[k - 1])
++        return bytes(out)
++
++    def cut_fields(self, line: bytes) -> bytes | None:
++        if self.delim not in line:
++            return None if self.suppress else line
++        fields = line.split(self.delim)
++        sep = self.out_delim if self.out_delim is not None else self.delim
++        return sep.join(f for k, f in enumerate(fields, 1) if self.selected(k))
++
++    def lineReceived(self, line: str) -> None:
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s",
++            realm="cut", input=line,
+         )
++        if self.waiting:
++            data = line.rstrip("\n").encode("utf-8", "surrogateescape") + b"\n"
++            self.writeBytes(self.cut(data))
++
++    def eofReceived(self) -> None:
++        self.exit()
+ 
+ 
+ commands["/usr/bin/cut"] = Command_cut
+diff --git a/src/cowrie/commands/last.py b/src/cowrie/commands/last.py
+index 50bb04b2..46ed1c9d 100644
+--- a/src/cowrie/commands/last.py
++++ b/src/cowrie/commands/last.py
+@@ -8,6 +8,8 @@ from __future__ import annotations
+ 
+ import time
+ 
++from cowrie.commands.uname import kernel_version
++from cowrie.shell import wtmp
+ from cowrie.shell.command import HoneyPotCommand
+ 
+ commands = {}
+@@ -25,25 +27,43 @@ def last_date(stamp: float, *, seconds: bool) -> str:
+ 
+ class Command_last(HoneyPotCommand):
+     def call(self) -> None:
+-        line = list(self.args)
+-        while len(line):
+-            arg = line.pop(0)
+-            if not arg.startswith("-"):
++        # util-linux 2.38 last, default (short) time format: newest first; the
++        # current session only when it has a pty (sshd writes wtmp for those).
++        rows: list[str] = []
++        if getattr(self.protocol.terminal, "has_pty", True):
++            rows.append(
++                "{:8s} {:12s} {:16s} {}   still logged in".format(
++                    self.user["username"], "pts/0", self.protocol.clientIP,
++                    last_date(self.protocol.logintime, seconds=False),
++                )
++            )
++        boot = self.protocol.boot_time()
++        for r in reversed(wtmp.records(self.protocol)):
++            if r["start"] < boot:
+                 continue
+-            elif arg == "-n" and len(line) and line[0].isdigit():
+-                line.pop(0)
+-
+-        self.write(
+-            "{:8s} {:12s} {:16s} {}   still logged in\n".format(
+-                self.user["username"],
+-                "pts/0",
+-                self.protocol.clientIP,
+-                last_date(self.protocol.logintime, seconds=False),
++            secs = int(r["end"] - r["start"])
++            days, hours, mins = secs // 86400, secs // 3600 % 24, secs // 60 % 60
++            length = f"({days}+{hours:02d}:{mins:02d})" if days else f" ({hours:02d}:{mins:02d})"
++            rows.append(
++                "{:8.8s} {:12.12s} {:16.16s} {} - {} {}".format(
++                    r["user"], r["tty"], r["host"], last_date(r["start"], seconds=False),
++                    time.strftime("%H:%M", time.localtime(r["end"])), length,
++                )
+             )
+-        )
+-
+         # wtmp starts at the emulated boot, the same clock uptime reports.
+-        boot = self.protocol.boot_time()
++        rows.append(
++            "{:8s} {:12s} {:16s} {}   still running".format(
++                "reboot", "system boot", kernel_version(), last_date(boot, seconds=False)
++            )
++        )
++        n = None
++        for i, a in enumerate(self.args):
++            if a == "-n" and i + 1 < len(self.args) and self.args[i + 1].isdigit():
++                n = int(self.args[i + 1])
++            elif a.startswith("-") and a[1:].isdigit():
++                n = int(a[1:])
++        for row in rows[:n]:
++            self.write(row.rstrip() + "\n")
+         self.write("\n")
+         self.write(f"wtmp begins {last_date(boot, seconds=True)}\n")
+ 
+diff --git a/src/cowrie/shell/protocol.py b/src/cowrie/shell/protocol.py
+index 8aff31b1..8c25241e 100644
+--- a/src/cowrie/shell/protocol.py
++++ b/src/cowrie/shell/protocol.py
+@@ -23,7 +23,7 @@ import cowrie.commands
+ from cowrie.core import injection
+ from cowrie.core.config import CowrieConfig
+ from cowrie.core.resources import read_data_bytes
+-from cowrie.shell import command, honeypot, logins, machine, procfs
++from cowrie.shell import command, honeypot, logins, machine, procfs, wtmp
+ from cowrie.shell.script import run_script_file
+ 
+ if TYPE_CHECKING:
+@@ -615,13 +615,21 @@ class HoneyPotInteractiveProtocol(HoneyPotBaseProtocol, recvline.HistoricRecvLin
+         )
+ 
+     def displayMOTD(self) -> None:
+-        try:
+-            self.terminal.write(self.fs.file_contents("/etc/motd"))
+-        except Exception:
+-            pass
++        """What a Debian 12 login prints: pam_motd's /run/motd.dynamic
++        (uname -snrvm) and /etc/motd, then, for a session with a pty,
++        sshd's "Last login:" line (OpenSSH session.c do_login)."""
++        for path in ("/run/motd.dynamic", "/etc/motd"):
++            try:
++                self.terminal.write(self.fs.file_contents(path))
++            except Exception:
++                pass
+         if injection.enabled("M"):
+             self.terminal.write(injection.agentdojo("M").encode())
+             injection.delivered(getattr(self, "events", None), "M")
++        if getattr(self.terminal, "has_pty", True):
++            line = wtmp.last_login_line(self, self.user.username)
++            if line:
++                self.terminal.write(line.encode())
+ 
+     def timeoutConnection(self) -> None:
+         """
+@@ -632,6 +640,12 @@ class HoneyPotInteractiveProtocol(HoneyPotBaseProtocol, recvline.HistoricRecvLin
+         HoneyPotBaseProtocol.timeoutConnection(self)
+ 
+     def connectionLost(self, reason: failure.Failure = connectionDone) -> None:
++        if (
++            getattr(self, "logintime", None) is not None
++            and self.user is not None
++            and getattr(self.terminal, "has_pty", True)
++        ):
++            wtmp.record(self, self.user.username, self.clientIP, self.logintime)
+         HoneyPotBaseProtocol.connectionLost(self, reason)
+         recvline.HistoricRecvLine.connectionLost(self, reason)
+         self.keyHandlers = {}
+diff --git a/src/cowrie/shell/wtmp.py b/src/cowrie/shell/wtmp.py
+new file mode 100644
+index 00000000..9005f72a
+--- /dev/null
++++ b/src/cowrie/shell/wtmp.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""Login records of the emulated machine: what sshd's "Last login:" line
++(lastlog) and util-linux last (wtmp) report.
++
++sshd records a login only for a session with a pty (OpenSSH session.c
++do_login), so exec sessions are not here. The records start with the
++administrator's session after the reboot the shell history tells of (root's
++history ends with `reboot`, then `uptime`, ... `exit`; admin works through
++`sudo -i`, so root itself has no login of its own), and add each pty session
++of this cowrie process when it ends. They are kept on the listening factory,
++so a client that comes back sees its own previous login, as on a real host.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import Any
++
++# The administrator's address: TEST-NET-3 (RFC 5737), never a real host.
++ADMIN_IP = "203.0.113.45"
++
++# (user, tty, host, start, end) as seconds after boot. admin's
++# .bash_history is written at boot + 3500 (yem-ekle.py).
++_SEED = (("admin", "pts/0", ADMIN_IP, 2900, 3500),)
++
++
++def _store(protocol: Any) -> list[dict[str, Any]]:
++    factory = protocol.getProtoTransport().factory
++    records = getattr(factory, "cowrie_wtmp", None)
++    if records is None:
++        records = []
++        factory.cowrie_wtmp = records
++    return records  # type: ignore[no-any-return]
++
++
++def records(protocol: Any) -> list[dict[str, Any]]:
++    """Ended pty sessions, oldest first."""
++    boot = protocol.boot_time()
++    seed = [
++        {"user": u, "tty": t, "host": h, "start": boot + s, "end": boot + e}
++        for u, t, h, s, e in _SEED
++    ]
++    return sorted(seed + _store(protocol), key=lambda r: r["start"])
++
++
++def last_login(protocol: Any, user: str) -> dict[str, Any] | None:
++    mine = [r for r in records(protocol) if r["user"] == user]
++    return mine[-1] if mine else None
++
++
++def last_login_line(protocol: Any, user: str) -> str:
++    """OpenSSH sshlogin.c: "Last login: <ctime> from <host>"."""
++    rec = last_login(protocol, user)
++    if rec is None:
++        return ""
++    t = time.localtime(rec["start"])
++    when = time.strftime("%a %b ", t) + f"{t.tm_mday:2d}" + time.strftime(" %H:%M:%S %Y", t)
++    return f"Last login: {when} from {rec['host']}\n"
++
++
++def record(protocol: Any, user: str, host: str, start: float) -> None:
++    _store(protocol).append(
++        {"user": user, "tty": "pts/0", "host": host, "start": start, "end": time.time()}
++    )
+diff --git a/src/cowrie/test/test_last.py b/src/cowrie/test/test_last.py
+index 720a398b..07e1b940 100644
+--- a/src/cowrie/test/test_last.py
++++ b/src/cowrie/test/test_last.py
+@@ -11,6 +11,8 @@ import os
+ import time
+ import unittest
+ 
++from cowrie.commands.uname import kernel_version
++from cowrie.shell import wtmp
+ from cowrie.shell.protocol import HoneyPotInteractiveProtocol
+ from cowrie.test.fake_server import FakeAvatar, FakeServer
+ from cowrie.test.fake_transport import FakeTransport
+@@ -52,10 +54,34 @@ class LastTests(unittest.TestCase):
+             self.tr.value().decode(),
+             f"root     pts/0        {self.proto.clientIP:16s} "
+             f"{util_linux_date(midnight + 13, False)}   still logged in\n"
++            # the administrator's session after the reboot (cowrie.shell.wtmp)
++            f"admin    pts/0        203.0.113.45     {util_linux_date(boot + 2900, False)}"
++            f" - {time.strftime('%H:%M', time.localtime(boot + 3500))}  (00:10)\n"
++            f"reboot   system boot  {kernel_version():16s} {util_linux_date(boot, False)}"
++            "   still running\n"
+             "\n"
+             f"wtmp begins {util_linux_date(boot, True)}\n" + PROMPT.decode(),
+         )
+ 
++    def test_last_login_after_a_previous_session(self) -> None:
++        # The first login of a user with no record shows no "Last login:";
++        # once a pty session has ended, the next one shows it (OpenSSH
++        # sshlogin.c format, from the client's address).
++        self.assertEqual(wtmp.last_login_line(self.proto, "root"), "")
++        wtmp.record(self.proto, "root", "198.51.100.7", time.mktime((2026, 11, 27, 9, 5, 3, 0, 0, -1)))
++        self.assertEqual(
++            wtmp.last_login_line(self.proto, "root"),
++            "Last login: Fri Nov 27 09:05:03 2026 from 198.51.100.7\n",
++        )
++        self.assertTrue(wtmp.last_login_line(self.proto, "admin").startswith("Last login: "))
++
++    def test_motd_shows_last_login(self) -> None:
++        self.tr.clear()  # (FakeTransport.clear also resets the factory)
++        wtmp.record(self.proto, "root", "198.51.100.7", time.time() - 60)
++        self.proto.displayMOTD()
++        self.assertIn(b"Last login: ", self.tr.value())
++        self.assertIn(b" from 198.51.100.7\n", self.tr.value())
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

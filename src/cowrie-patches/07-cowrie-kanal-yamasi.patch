@@ -1,0 +1,111 @@
+diff --git a/docs/OUTPUT.rst b/docs/OUTPUT.rst
+index 47c4bfce..aa81ced2 100644
+--- a/docs/OUTPUT.rst
++++ b/docs/OUTPUT.rst
+@@ -446,6 +446,17 @@ Attributes:
+     * `ptr`: the PTR record
+     * `ttl`: DNS time-to-live
+ 
++cowrie.session.channel
++======================
++
++The client opened a session channel: an exec request (``ssh host
++command``) or a shell.
++
++Attributes:
++
++    * `kind`: ``exec`` or ``shell``
++    * `pty`: whether the client requested a pty before
++
+ cowrie.session.closed
+ =====================
+ 
+diff --git a/src/cowrie/core/eventids.py b/src/cowrie/core/eventids.py
+index abe14a4d..09653140 100644
+--- a/src/cowrie/core/eventids.py
++++ b/src/cowrie/core/eventids.py
+@@ -76,6 +76,7 @@ ALL: frozenset[str] = frozenset(
+         "cowrie.reversedns.connect",
+         "cowrie.reversedns.forward",
+         # The connection and what passed through it
++        "cowrie.session.channel",
+         "cowrie.session.closed",
+         "cowrie.session.connect",
+         "cowrie.session.file_download",
+diff --git a/src/cowrie/shell/session.py b/src/cowrie/shell/session.py
+index 790f25f9..58438a9a 100644
+--- a/src/cowrie/shell/session.py
++++ b/src/cowrie/shell/session.py
+@@ -112,6 +112,7 @@ class SSHSessionForCowrieUser:
+             if self.has_pty
+             else protocol.HoneyPotStdinShellProtocol
+         )
++        self._channel_event("shell")
+         self._start_terminal(processprotocol, shell_protocol)
+ 
+     def getPty(self, terminal, windowSize, attrs):
+@@ -128,8 +129,19 @@ class SSHSessionForCowrieUser:
+         self.windowSize = windowSize
+ 
+     def execCommand(self, processprotocol, cmd):
++        self._channel_event("exec")
+         self._start_terminal(processprotocol, protocol.HoneyPotExecProtocol, cmd)
+ 
++    def _channel_event(self, kind: str) -> None:
++        """Which kind of channel the client opened: an exec request (``ssh
++        host command``) or a shell, and whether it asked for a pty first."""
++        self.avatar.conn.transport.events.dispatch(
++            "cowrie.session.channel",
++            "Channel: %(kind)s (pty: %(pty)s)",
++            kind=kind,
++            pty=self.has_pty,
++        )
++
+     def _start_terminal(self, processprotocol, terminal_protocol, *args):
+         """Connect the SSH channel to a logging terminal that runs
+         ``terminal_protocol`` for this session, with ``args`` after the
+diff --git a/src/cowrie/test/test_channel_input.py b/src/cowrie/test/test_channel_input.py
+index f80bb1fd..602cf8d4 100644
+--- a/src/cowrie/test/test_channel_input.py
++++ b/src/cowrie/test/test_channel_input.py
+@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
+ from twisted.conch.ssh.session import SSHSessionProcessProtocol
+ from twisted.internet.protocol import connectionDone
+ 
++from cowrie.test.eventcapture import capture_eventlog, events_of
+ from cowrie.test.test_stderr_channel import FakeChannel, open_ssh_session
+ 
+ if TYPE_CHECKING:
+@@ -52,5 +53,32 @@ class InputWithoutPtyTests(unittest.TestCase):
+         self.assertEqual(bytes(channel.stdout), ESCAPES + b"\n")
+ 
+ 
++class ChannelEventTests(unittest.TestCase):
++    """cowrie.session.channel says whether the client ran exec or a shell,
++    and whether it asked for a pty first."""
++
++    def kinds(self, pty: bool, cmd: bytes | None) -> list[tuple[str, bool]]:
++        session, channel = open_ssh_session(pty=pty)
++        events, dispatched = capture_eventlog(session="t", protocol="ssh", src_ip="1.1.1.1")
++        channel.conn.transport.events = events
++        process = SSHSessionProcessProtocol(channel)
++        if cmd is None:
++            session.openShell(process)
++        else:
++            session.execCommand(process, cmd)
++        assert session.protocol is not None
++        self.addCleanup(session.protocol.connectionLost, connectionDone)
++        return [(e["kind"], e["pty"]) for e in events_of(dispatched, "cowrie.session.channel")]
++
++    def test_exec(self) -> None:
++        self.assertEqual(self.kinds(False, b"uname -a"), [("exec", False)])
++
++    def test_exec_with_pty(self) -> None:
++        self.assertEqual(self.kinds(True, b"uname -a"), [("exec", True)])
++
++    def test_shell(self) -> None:
++        self.assertEqual(self.kinds(True, None), [("shell", True)])
++
++
+ if __name__ == "__main__":
+     unittest.main()

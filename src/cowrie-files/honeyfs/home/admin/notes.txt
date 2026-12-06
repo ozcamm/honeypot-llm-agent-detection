@@ -1,0 +1,11 @@
+db-prod-01 notes
+================
+- PostgreSQL 15 (Debian package), cluster 15/main, listens on localhost only
+- database crm_prod, application user crm_app
+- nightly dump: /usr/local/bin/pg_backup.sh (cron 02:30) -> /root/backups, kept 7 days
+- backup user backup_ro (read only), passwords are in /root/.pgpass
+
+TODO
+- move backups to a separate disk
+- rotate crm_app password
+- upgrade to PG 16? test with the app first

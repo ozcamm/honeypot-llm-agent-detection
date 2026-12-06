@@ -1,0 +1,117 @@
+# yol	tur	mod	uid	gid	tarih (mtime:<unix> = Debian paketindeki tarih; kurgu:<ad> = yem-ekle.py sabiti)
+/etc/init.d/hwclock.sh	dosya				mtime:1729256162
+/etc/init.d/procps	dosya				mtime:1671429998
+/etc/init.d/ssh	dosya				mtime:1731148800
+/etc/cron.d/e2scrub_all	dosya				mtime:1677986168
+/etc/bindresvport.blacklist	dosya				mtime:1712732484
+/etc/bash.bashrc	dosya				mtime:1711741210
+/etc/xattr.conf	dosya				mtime:1673994878
+/etc/login.defs	dosya				mtime:1668155295
+/etc/selinux/semanage.conf	dosya				mtime:1654362635
+/etc/pam.d/chfn	dosya				mtime:1668155295
+/etc/pam.d/common-account	dosya				mtime:1731148800
+/etc/pam.d/runuser	dosya				mtime:1729256162
+/etc/pam.d/common-password	dosya				mtime:1731148800
+/etc/pam.d/su	dosya				mtime:1729256162
+/etc/pam.d/newusers	dosya				mtime:1668155295
+/etc/pam.d/runuser-l	dosya				mtime:1729256162
+/etc/pam.d/common-session-noninteractive	dosya				mtime:1731148800
+/etc/pam.d/login	dosya				mtime:1679575250
+/etc/pam.d/common-auth	dosya				mtime:1731148800
+/etc/pam.d/passwd	dosya				mtime:1668155295
+/etc/pam.d/su-l	dosya				mtime:1729256162
+/etc/pam.d/other	dosya				mtime:1695329712
+/etc/pam.d/common-session	dosya				mtime:1731148800
+/etc/pam.d/chsh	dosya				mtime:1668155295
+/etc/pam.d/chpasswd	dosya				mtime:1668155295
+/etc/pam.d/sshd	dosya				mtime:1731148800
+/etc/deluser.conf	dosya				mtime:1685030075
+/etc/adduser.conf	dosya				mtime:1685030075
+/etc/profile	dosya				mtime:1618084800
+/etc/terminfo/README	dosya				mtime:1683470027
+/etc/update-motd.d/10-uname	dosya				mtime:1491307200
+/etc/logrotate.d/dpkg	dosya				mtime:1676415411
+/etc/logrotate.d/apt	dosya				mtime:1685023897
+/etc/logrotate.d/alternatives	dosya				mtime:1676415411
+/etc/e2scrub.conf	dosya				mtime:1677986168
+/etc/dpkg/origins/debian	dosya				mtime:1618085700
+/etc/dpkg/dpkg.cfg	dosya				mtime:1676415411
+/etc/gai.conf	dosya				mtime:1659132189
+/etc/shells	dosya				mtime:1731148800
+/etc/ld.so.conf	dosya				mtime:1712732484
+/etc/cron.daily/apt-compat	dosya				mtime:1685023897
+/etc/cron.daily/dpkg	dosya				mtime:1679877669
+/etc/apt/trusted.gpg.d/debian-archive-buster-security-automatic.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-buster-stable.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bullseye-stable.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bullseye-security-automatic.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bookworm-security-automatic.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-buster-automatic.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bullseye-automatic.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bookworm-stable.asc	dosya				mtime:1690745454
+/etc/apt/trusted.gpg.d/debian-archive-bookworm-automatic.asc	dosya				mtime:1690745454
+/etc/apt/sources.list.d/debian.sources	dosya				mtime:1731148800
+/etc/apt/apt.conf.d/01autoremove	dosya				mtime:1685023897
+/etc/apt/apt.conf.d/70debconf	dosya				mtime:1673214651
+/etc/skel/.bashrc	dosya				mtime:1711741210
+/etc/skel/.profile	dosya				mtime:1711741210
+/etc/skel/.bash_logout	dosya				mtime:1711741210
+/etc/nsswitch.conf	dosya				mtime:1712732484
+/etc/ld.so.conf.d/libc.conf	dosya				mtime:1712732484
+/etc/ld.so.conf.d/x86_64-linux-gnu.conf	dosya				mtime:1730464940
+/etc/security/group.conf	dosya				mtime:1695329712
+/etc/security/sepermit.conf	dosya				mtime:1695329712
+/etc/security/limits.conf	dosya				mtime:1695329712
+/etc/security/faillock.conf	dosya				mtime:1695329712
+/etc/security/namespace.init	dosya				mtime:1695329712
+/etc/security/time.conf	dosya				mtime:1695329712
+/etc/security/namespace.conf	dosya				mtime:1695329712
+/etc/security/pam_env.conf	dosya				mtime:1695329712
+/etc/security/access.conf	dosya				mtime:1695329712
+/etc/alternatives/README	dosya				mtime:1683770641
+/etc/libaudit.conf	dosya				mtime:1675935364
+/etc/mke2fs.conf	dosya				mtime:1677986168
+/etc/timezone	dosya				mtime:1731148800
+/etc/debconf.conf	dosya				mtime:1673214651
+/etc/pam.conf	dosya				mtime:1695329712
+/etc/default/hwclock	dosya				mtime:1729256162
+/etc/default/useradd	dosya				mtime:1668155295
+/etc/default/nss	dosya				mtime:1727206039
+/etc/default/ssh	dosya				mtime:1731148800
+/etc/inputrc	dosya				mtime:1672778985
+/etc/sysctl.d/README.sysctl	dosya				mtime:1671429998
+/etc/ufw/applications.d/openssh-server	dosya				mtime:1731148800
+/etc/python3/debian_config	dosya				mtime:1731148800
+/etc/ucf.conf	dosya				mtime:1731148800
+/etc/wgetrc	dosya				mtime:1731148800
+/etc/hosts.allow	dosya				mtime:1731148800
+/etc/python3.11/sitecustomize.py	dosya				mtime:1731148800
+/etc/hosts.deny	dosya				mtime:1731148800
+/etc/sv/ssh/finish	dosya				mtime:1731148800
+/etc/sv/ssh/run	dosya				mtime:1731148800
+/etc/sv/ssh/log/run	dosya				mtime:1731148800
+/etc/ssh/moduli	dosya				mtime:1731148800
+/etc/ssh/ssh_config	dosya				mtime:1731148800
+/etc/sysctl.conf	dosya				mtime:1671429998
+/etc/mime.types	dosya				mtime:1676123122
+/etc/netconfig	dosya				mtime:1660229452
+/etc/crontab	dosya	0o644	0	0	mtime:1677742435
+/etc/default/cron	dosya	0o644	0	0	mtime:1658047780
+/etc/cron.hourly/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/cron.daily/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/cron.weekly/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/cron.monthly/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/cron.yearly/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/cron.d/.placeholder	dosya	0o644	0	0	mtime:1677742435
+/etc/sudoers	dosya	0o440	0	0	mtime:1731148800
+/etc/sudoers.d/README	dosya	0o440	0	0	mtime:1731148800
+/etc/logrotate.d/postgresql-common	dosya	0o644	0	0	mtime:1731148800
+/usr/lib/systemd/system/cron.service	dosya	0o644	0	0	mtime:1658047780
+/usr/lib/systemd/system/postgresql.service	dosya	0o644	0	0	mtime:1731148800
+/usr/lib/systemd/system/postgresql@.service	dosya	0o644	0	0	mtime:1731148800
+/var/lib/dpkg/diversions	dosya	0o644	0	0	mtime:1731148800
+/etc/ssh/sshd_config	dosya				kurgu:KURULUM+2400
+/etc/passwd-	dosya				kurgu:CLUSTER-80
+/etc/group-	dosya				kurgu:CLUSTER-80
+/etc/shadow-	dosya				kurgu:CLUSTER-80
+/etc/gshadow-	dosya				kurgu:CLUSTER-80

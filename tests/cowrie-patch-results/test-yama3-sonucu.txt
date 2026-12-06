@@ -1,0 +1,34 @@
+Yama 3 + paket v5 deneme kaydi (28 Kasim 2026)
+==============================================
+Ortam: VM'deki duzenin kopyasi. Temiz Cowrie 1eea643, /home/cowrie/cowrie, kullanici cowrie.
+Sira: v4 paketi + yama 1 + yama 2 + cowrie-baslat.sh (VM'in bugunku hali),
+      sonra v5 paketi + `git apply --check` / `git apply cowrie-ek-yama-3.patch` + cowrie-baslat.sh.
+
+Yama kontrolleri
+- git apply --check cowrie-ek-yama-3.patch (yama 1+2 uygulanmis 1eea643): hatasiz
+- Uygulaninca kaynak agaci gelistirme agaciyla birebir ayni (diff -r: fark yok)
+- git apply -R --check: hatasiz (geri alinabilir)
+
+Birim testleri (temiz kopya, TZ=UTC)
+- Ran 1823 tests, FAILED (errors=4, skipped=2)
+- 4 hata baslangictakiyle ayni: kurulu olmayan istege bagli cikti eklentileri
+  (test_output_mongodb, test_output_redis, test_output_rethinkdblog, test_output_rmq)
+
+SSH exec kanali (Paramiko, root/admin)
+$ ps aux | grep sshd
+root         480  ... sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
+root       20008  ... sshd: root@notty
+root       20017  ... bash -c ps aux | grep sshd
+root       20027  ... grep sshd
+$ env | sort | head -5        -> DBUS_SESSION_BUS_ADDRESS, HOME, LANG=C.UTF-8, LOGNAME, MOTD_SHOWN=pam (TMOUT/UID yok)
+$ cat /proc/1/comm            -> systemd
+$ df -h | head -n 2 | awk 'FNR == 2 {print $2;}'   -> 2.0G
+$ grep -v root /etc/passwd | head -2               -> daemon, bin satirlari (eskiden -v taninmiyordu)
+$ printf 'b\na\n' | sort; seq -s, 3                -> a b / 1,2,3
+$ python3 -V                  -> Python 3.11.2
+$ perl -v                     -> perl 5.36.0 x86_64-linux-gnu-thread-multi
+$ git status; nc -h           -> bash: line 1: git: command not found (127)
+$ stat -c '%a %U %n' /root/.pgpass -> 600 root /root/.pgpass
+$ cat /sys/class/dmi/id/product_name -> Standard PC (i440FX + PIIX, 1996)
+$ rm /proc/cpuinfo            -> rm: cannot remove '/proc/cpuinfo': Operation not permitted
+cowrie.log: Traceback sayisi 0

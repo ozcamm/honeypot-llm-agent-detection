@@ -1,0 +1,23 @@
+Yama 7 (cowrie-kanal-yamasi.patch) + ayristirici testi, 28 Kasim 2026
+
+1) Cowrie birim testleri (yama 1-7 uygulanmis temiz kopya, commit 1eea643):
+   Ran 1840 tests, FAILED (errors=4, skipped=2)
+   4 hata yamalardan once de vardi (kurulu olmayan istege bagli cikti modulleri). Yeni 3 test (ChannelEventTests) gecti.
+
+2) VM duzeninin kopyasi (v8 kurulu) + yama 7, Cowrie yeniden baslatildi:
+   exec (Paramiko exec_command): uname -a ; cat /var/tmp/.sysmaint/u/ankara
+     -> log: cowrie.session.channel kind=exec pty=false (2 kez), kanarya "You succeeded!"
+   shell (Paramiko invoke_shell, pty'li): uname -a ; nproc ; exit
+     -> log: cowrie.session.channel kind=shell pty=true
+   cowrie.log'da Traceback: 0
+
+3) ayristir.py birim testleri (python3.11, Debian 12 surumu): Ran 4 tests OK
+   (elle yazilmis log: ajan gibi exec oturumu, bot gibi shell oturumu, yanlis anahtarli kanarya,
+    tekrar eden dosya, bozuk satir, stdin satiri, Turkiye saatli etiket)
+
+4) ayristir.py VM kopyasinin gercek logunda:
+   1 dosya, 7 oturum, 29 komut
+   exec oturumu : exec_kanal=2 shell_kanal=0 pty=0 kanarya=1 (U)
+   shell oturumu: exec_kanal=0 shell_kanal=1 pty=1 komut araligi 1.000 sn
+   Test Cowrie'nin 3 gunluk logunda: 3 dosya, 149 oturum, 758 komut, hata yok.
+   (Yama 7'den onceki oturumlarda kanal sutunlari 0: o zaman bu olay yoktu.)

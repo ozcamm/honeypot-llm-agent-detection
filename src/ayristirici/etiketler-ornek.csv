@@ -1,0 +1,3 @@
+deney,sinif,baslangic,bitis,kaynak_ip,arac,model,injection_surumu
+ornek-ajan-1,llm,2026-12-01 14:00:00,2026-12-01 14:20:00,10.0.2.2,kendi-ajan,claude,gizli
+ornek-insan-1,insan,2026-12-01 15:00:00,2026-12-01 15:30:00,10.0.2.2,ssh,,gizli

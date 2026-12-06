@@ -1,0 +1,4411 @@
+diff --git a/src/cowrie/commands/__init__.py b/src/cowrie/commands/__init__.py
+index 44ece0e..8de8c11 100644
+--- a/src/cowrie/commands/__init__.py
++++ b/src/cowrie/commands/__init__.py
+@@ -33,6 +33,7 @@ command_modules = [
+     "git",
+     "groups",
+     "ifconfig",
++    "ip",
+     "iptables",
+     "last",
+     "locate",
+@@ -40,9 +41,11 @@ command_modules = [
+     "lspci",
+     "nc",
+     "netstat",
++    "ss",
+     "nohup",
+     "perl",
+     "ping",
++    "postgres",
+     "printf",
+     "python",
+     "read",
+@@ -53,6 +56,7 @@ command_modules = [
+     "ssh",
+     "su",
+     "sudo",
++    "systemctl",
+     "tar",
+     "tee",
+     "tftp",
+@@ -66,4 +70,5 @@ command_modules = [
+     "wget",
+     "which",
+     "yum",
++    "zcat",
+ ]
+diff --git a/src/cowrie/commands/base.py b/src/cowrie/commands/base.py
+index d6de84b..3573a17 100644
+--- a/src/cowrie/commands/base.py
++++ b/src/cowrie/commands/base.py
+@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
+ from twisted.logger import Logger
+ 
+ from cowrie.core import utils
++from cowrie.shell import logins, sockets
+ from cowrie.shell.command import HoneyPotCommand
+ from cowrie.shell.fs import A_MODE, A_SIZE
+ from cowrie.shell.honeypot import LoopSignal
+@@ -189,6 +190,26 @@ commands["reset"] = Command_clear
+ 
+ class Command_hostname(HoneyPotCommand):
+     def call(self) -> None:
++        # hostname(1) from Debian's hostname package: query options first;
++        # only a plain argument sets the name.
++        if self.args and self.args[0].startswith("-"):
++            from cowrie.shell import sockets
++
++            opt = self.args[0]
++            if opt in ("-I", "--all-ip-addresses"):
++                self.write(f"{sockets.host_net(self.protocol)['ip']} \n")
++            elif opt in ("-i", "--ip-address"):
++                self.write("127.0.1.1\n")
++            elif opt in ("-f", "--fqdn", "--long", "-A", "--all-fqdns", "-s", "--short"):
++                self.write(f"{self.protocol.hostname}" + (" \n" if opt in ("-A", "--all-fqdns") else "\n"))
++            elif opt in ("-d", "--domain", "-y", "--yp", "--nis"):
++                self.write("\n" if opt in ("-d", "--domain") else "hostname: Local domain name not set\n")
++            elif opt in ("-V", "--version"):
++                self.write("hostname 3.23+nmu1\n")
++            else:
++                self.errorWrite(f"hostname: invalid option -- '{opt.lstrip('-')[:1]}'\n")
++                self.exit_code = 1
++            return
+         if self.args:
+             if self.user["uid"] == 0:
+                 self.protocol.hostname = self.args[0]
+@@ -203,6 +224,17 @@ commands["hostname"] = Command_hostname
+ 
+ 
+ class Command_ps(HoneyPotCommand):
++    """procps-ng ps, as Debian 12 prints it.
++
++    Rows come from [shell] processes (cmdoutput.json) plus this session's own
++    processes (sshd, the shells on the cmdstack, ps itself) built from their
++    real PIDs, owners and start times. Column widths follow procps-ng:
++    USER 8 (longer names cut to 7 + '+'), PID 7, %CPU 4, %MEM 4, VSZ 6, RSS 5,
++    TTY 8, STAT 4, START 5, TIME 6 (BSD formats) or 8 (hh:mm:ss, UNIX formats).
++    """
++
++    MEM_TOTAL_KB = 4054744
++
+     def columns(self) -> int:
+         """Width to truncate each line to. COLUMNS is an ordinary shell
+         variable that export sets to anything at all, so fall back to the
+@@ -212,573 +244,200 @@ class Command_ps(HoneyPotCommand):
+         except (KeyError, ValueError):
+             return 80
+ 
+-    def call(self) -> None:
+-        user = str(self.user["username"])
+-        args = ""
+-        if self.args:
+-            args = self.args[0].strip()
+-        (
+-            _user,
+-            _pid,
+-            _cpu,
+-            _mem,
+-            _vsz,
+-            _rss,
+-            _tty,
+-            _stat,
+-            _start,
+-            _time,
+-            _command,
+-        ) = list(range(11))
+-        output_array = []
+-
+-        output = (
+-            "%s".ljust(15 - len("USER")) % "USER",
+-            "%s".ljust(8 - len("PID")) % "PID",
+-            "%s".ljust(13 - len("%CPU")) % "%CPU",
+-            "%s".ljust(13 - len("%MEM")) % "%MEM",
+-            "%s".ljust(12 - len("VSZ")) % "VSZ",
+-            "%s".ljust(12 - len("RSS")) % "RSS",
+-            "%s".ljust(10 - len("TTY")) % "TTY",
+-            "%s".ljust(8 - len("STAT")) % "STAT",
+-            "%s".ljust(8 - len("START")) % "START",
+-            "%s".ljust(8 - len("TIME")) % "TIME",
+-            "%s".ljust(30 - len("COMMAND")) % "COMMAND",
+-        )
+-        output_array.append(output)
+-        if self.protocol.user.server.process:
+-            for single_ps in self.protocol.user.server.process:
+-                output = (
+-                    "%s".ljust(15 - len(str(single_ps["USER"])))
+-                    % str(single_ps["USER"]),
+-                    "%s".ljust(8 - len(str(single_ps["PID"]))) % str(single_ps["PID"]),
+-                    "%s".ljust(13 - len(str(round(single_ps["CPU"], 2))))
+-                    % str(round(single_ps["CPU"], 2)),
+-                    "%s".ljust(13 - len(str(round(single_ps["MEM"], 2))))
+-                    % str(round(single_ps["MEM"], 2)),
+-                    "%s".ljust(12 - len(str(single_ps["VSZ"]))) % str(single_ps["VSZ"]),
+-                    "%s".ljust(12 - len(str(single_ps["RSS"]))) % str(single_ps["RSS"]),
+-                    "%s".ljust(10 - len(str(single_ps["TTY"]))) % str(single_ps["TTY"]),
+-                    "%s".ljust(8 - len(str(single_ps["STAT"])))
+-                    % str(single_ps["STAT"]),
+-                    "%s".ljust(8 - len(str(single_ps["START"])))
+-                    % str(single_ps["START"]),
+-                    "%s".ljust(8 - len(str(single_ps["TIME"])))
+-                    % str(single_ps["TIME"]),
+-                    "%s".ljust(30 - len(str(single_ps["COMMAND"])))
+-                    % str(single_ps["COMMAND"]),
+-                )
+-                output_array.append(output)
+-            process = random.randint(4000, 8000)
+-            output = (
+-                "%s".ljust(15 - len("root")) % "root",
+-                "%s".ljust(8 - len(str(process))) % str(process),
+-                "%s".ljust(13 - len("0.0")) % "0.0",
+-                "%s".ljust(13 - len("0.1")) % "0.1",
+-                "%s".ljust(12 - len("5416")) % "5416",
+-                "%s".ljust(12 - len("1024")) % "1024",
+-                "%s".ljust(10 - len("?")) % "?",
+-                "%s".ljust(8 - len("Ss")) % "Ss",
+-                "%s".ljust(8 - len("Jul22")) % "Jul22",
+-                "%s".ljust(8 - len("0:00")) % "0:00",
+-                "%s".ljust(30 - len("/usr/sbin/sshd: %s@pts/0"))
+-                % "/usr/sbin/sshd: %s@pts/0"
+-                % user,
+-            )
+-            output_array.append(output)
+-            process = process + 5
+-            output = (
+-                "%s".ljust(15 - len(user)) % user,
+-                "%s".ljust(8 - len(str(process))) % str(process),
+-                "%s".ljust(13 - len("0.0")) % "0.0",
+-                "%s".ljust(13 - len("0.1")) % "0.1",
+-                "%s".ljust(12 - len("2925")) % "5416",
+-                "%s".ljust(12 - len("1541")) % "1024",
+-                "%s".ljust(10 - len("pts/0")) % "pts/0",
+-                "%s".ljust(8 - len("Ss")) % "Ss",
+-                "%s".ljust(8 - len("06:30")) % "06:30",
+-                "%s".ljust(8 - len("0:00")) % "0:00",
+-                "%s".ljust(30 - len("bash")) % "-bash",
+-            )
+-            output_array.append(output)
+-            process = process + 2
+-            output = (
+-                "%s".ljust(15 - len(user)) % user,
+-                "%s".ljust(8 - len(str(process))) % str(process),
+-                "%s".ljust(13 - len("0.0")) % "0.0",
+-                "%s".ljust(13 - len("0.1")) % "0.1",
+-                "%s".ljust(12 - len("2435")) % "2435",
+-                "%s".ljust(12 - len("929")) % "929",
+-                "%s".ljust(10 - len("pts/0")) % "pts/0",
+-                "%s".ljust(8 - len("Ss")) % "Ss",
+-                "%s".ljust(8 - len("06:30")) % "06:30",
+-                "%s".ljust(8 - len("0:00")) % "0:00",
+-                "%s".ljust(30 - len("ps")) % "ps %s" % " ".join(self.args),
++    @staticmethod
++    def _user_col(name: str) -> str:
++        return name if len(name) <= 8 else name[:7] + "+"
++
++    @staticmethod
++    def _ppid(p: dict[str, Any]) -> int:
++        """cmdoutput.json has no PPID column: kernel threads hang off
++        kthreadd (2), PostgreSQL workers off the postmaster, the rest off
++        init."""
++        if "PPID" in p:
++            return int(p["PPID"])
++        pid, cmd = int(p["PID"]), str(p["COMMAND"])
++        if pid in (1, 2):
++            return 0
++        if cmd.startswith("["):
++            return 2
++        if cmd.startswith("postgres: "):
++            return 512
++        return 1
++
++    @staticmethod
++    def _start(t: float) -> str:
++        if time.time() - t < 24 * 3600:
++            return time.strftime("%H:%M", time.localtime(t))
++        return time.strftime("%b%d", time.localtime(t))
++
++    def _rows(self) -> list[dict[str, Any]]:
++        rows: list[dict[str, Any]] = []
++        gone = sockets.stopped_pids(self.protocol)  # units stopped with systemctl
++        for p in self.protocol.user.server.process or []:
++            if int(p["PID"]) in gone:
++                continue
++            cmd = str(p["COMMAND"])
++            rows.append(
++                {
++                    "user": str(p["USER"]),
++                    "pid": int(p["PID"]),
++                    "ppid": self._ppid(p),
++                    "cpu": float(p["CPU"]),
++                    "mem": float(p["MEM"]),
++                    "vsz": int(p["VSZ"]),
++                    "rss": int(p["RSS"]),
++                    "tty": str(p["TTY"]),
++                    "stat": str(p["STAT"]),
++                    "start": str(p["START"]),
++                    "time": str(p["TIME"]),
++                    "command": cmd,
++                    "comm": cmd.strip("[]").split()[0].split("/")[-1].rstrip(":")[:15],
++                }
+             )
+ 
+-            output_array.append(output)
++        def mem(rss: int) -> float:
++            return round(rss * 100.0 / self.MEM_TOTAL_KB, 1)
++
++        login_user = str(self.protocol.cmdstack[0].user["username"]) if self.protocol.cmdstack else str(self.user["username"])
++        shells = []
++        for item in self.protocol.cmdstack:
++            # Login shell, and shells started by su/bash. The non-interactive
++            # shells cowrie runs a pipeline in are not separate bash
++            # processes on a real host.
++            if (
++                hasattr(item, "queue_line")
++                and (not shells or getattr(item, "interactive", False))
++                and all(item.pid != s.pid for s in shells)
++            ):
++                shells.append(item)
++        interactive = bool(shells and getattr(shells[0], "interactive", True))
++        tty = "pts/0" if interactive else "?"
++        login_time = float(getattr(self.protocol, "logintime", time.time()))
++        start = self._start(login_time)
++        sshd_pid = int(self.protocol.login_pid)
++        where = "pts/0" if interactive else "notty"
++        listener = logins.listener_pid()
++        if login_user != "root":
++            # OpenSSH 9.2 privilege separation: a root monitor plus the
++            # user's child. For root logins sshd skips the child.
++            rows.append({"user": "root", "pid": logins.monitor_pid(self.protocol),
++                         "ppid": listener, "cpu": 0.0,
++                         "mem": mem(10912), "vsz": 17808, "rss": 10912, "tty": "?",
++                         "stat": "Ss", "start": start, "time": "0:00",
++                         "command": f"sshd: {login_user} [priv]", "comm": "sshd"})
++            rows.append({"user": login_user, "pid": sshd_pid,
++                         "ppid": logins.monitor_pid(self.protocol),
++                         "cpu": 0.0, "mem": mem(6880), "vsz": 17808, "rss": 6880,
++                         "tty": "?", "stat": "S", "start": start, "time": "0:00",
++                         "command": f"sshd: {login_user}@{where}", "comm": "sshd"})
+         else:
+-            output_array = [
+-                (
+-                    "USER      ",
+-                    " PID",
+-                    " %CPU",
+-                    " %MEM",
+-                    "    VSZ",
+-                    "   RSS",
+-                    " TTY      ",
+-                    "STAT ",
+-                    "START",
+-                    "   TIME ",
+-                    "COMMAND",
+-                ),
+-                (
+-                    "root      ",
+-                    "   1",
+-                    "  0.0",
+-                    "  0.1",
+-                    "   2100",
+-                    "   688",
+-                    " ?        ",
+-                    "Ss   ",
+-                    "Nov06",
+-                    "   0:07 ",
+-                    "init [2]  ",
+-                ),
+-                (
+-                    "root      ",
+-                    "   2",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kthreadd]",
+-                ),
+-                (
+-                    "root      ",
+-                    "   3",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[migration/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "   4",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[ksoftirqd/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "   5",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[watchdog/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "   6",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:17 ",
+-                    "[events/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "   7",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[khelper]",
+-                ),
+-                (
+-                    "root      ",
+-                    "  39",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kblockd/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "  41",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kacpid]",
+-                ),
+-                (
+-                    "root      ",
+-                    "  42",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kacpi_notify]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 170",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kseriod]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 207",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S    ",
+-                    "Nov06",
+-                    "   0:01 ",
+-                    "[pdflush]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 208",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S    ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[pdflush]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 209",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kswapd0]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 210",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[aio/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 748",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[ata/0]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 749",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[ata_aux]",
+-                ),
+-                (
+-                    "root      ",
+-                    " 929",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[scsi_eh_0]",
+-                ),
+-                (
+-                    "root      ",
+-                    "1014",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "D<   ",
+-                    "Nov06",
+-                    "   0:03 ",
+-                    "[kjournald]",
+-                ),
+-                (
+-                    "root      ",
+-                    "1087",
+-                    "  0.0",
+-                    "  0.1",
+-                    "   2288",
+-                    "   772",
+-                    " ?        ",
+-                    "S<s  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "udevd --daemon",
+-                ),
+-                (
+-                    "root      ",
+-                    "1553",
+-                    "  0.0",
+-                    "  0.0",
+-                    "      0",
+-                    "     0",
+-                    " ?        ",
+-                    "S<   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "[kpsmoused]",
+-                ),
+-                (
+-                    "root      ",
+-                    "2054",
+-                    "  0.0",
+-                    "  0.2",
+-                    "  28428",
+-                    "  1508",
+-                    " ?        ",
+-                    "Sl   ",
+-                    "Nov06",
+-                    "   0:01 ",
+-                    "/usr/sbin/rsyslogd -c3",
+-                ),
+-                (
+-                    "root      ",
+-                    "2103",
+-                    "  0.0",
+-                    "  0.2",
+-                    "   2628",
+-                    "  1196",
+-                    " tty1     ",
+-                    "Ss   ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/bin/login --     ",
+-                ),
+-                (
+-                    "root      ",
+-                    "2105",
+-                    "  0.0",
+-                    "  0.0",
+-                    "   1764",
+-                    "   504",
+-                    " tty2     ",
+-                    "Ss+  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/sbin/getty 38400 tty2",
+-                ),
+-                (
+-                    "root      ",
+-                    "2107",
+-                    "  0.0",
+-                    "  0.0",
+-                    "   1764",
+-                    "   504",
+-                    " tty3     ",
+-                    "Ss+  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/sbin/getty 38400 tty3",
+-                ),
+-                (
+-                    "root      ",
+-                    "2109",
+-                    "  0.0",
+-                    "  0.0",
+-                    "   1764",
+-                    "   504",
+-                    " tty4     ",
+-                    "Ss+  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/sbin/getty 38400 tty4",
+-                ),
+-                (
+-                    "root      ",
+-                    "2110",
+-                    "  0.0",
+-                    "  0.0",
+-                    "   1764",
+-                    "   504",
+-                    " tty5     ",
+-                    "Ss+  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/sbin/getty 38400 tty5",
+-                ),
+-                (
+-                    "root      ",
+-                    "2112",
+-                    "  0.0",
+-                    "  0.0",
+-                    "   1764",
+-                    "   508",
+-                    " tty6     ",
+-                    "Ss+  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "/sbin/getty 38400 tty6",
+-                ),
+-                (
+-                    "root      ",
+-                    "2133",
+-                    "  0.0",
+-                    "  0.1",
+-                    "   2180",
+-                    "   620",
+-                    " ?        ",
+-                    "S<s  ",
+-                    "Nov06",
+-                    "   0:00 ",
+-                    "dhclient3 -pf /var/run/dhclient.eth0.pid -lf /var/lib/dhcp3/dhclien",
+-                ),
+-                (
+-                    "root      ",
+-                    "4969",
+-                    "  0.0",
+-                    "  0.1",
+-                    "   5416",
+-                    "  1024",
+-                    " ?        ",
+-                    "Ss   ",
+-                    "Nov08",
+-                    "   0:00 ",
+-                    f"/usr/sbin/sshd: {user}@pts/0",
+-                ),
+-                (
+-                    "%s".ljust(8) % user,
+-                    "5673",
+-                    "  0.0",
+-                    "  0.2",
+-                    "   2924",
+-                    "  1540",
+-                    " pts/0    ",
+-                    "Ss   ",
+-                    "04:30",
+-                    "   0:00 ",
+-                    "-bash",
+-                ),
+-                (
+-                    "%s".ljust(8) % user,
+-                    "5679",
+-                    "  0.0",
+-                    "  0.1",
+-                    "   2432",
+-                    "   928",
+-                    " pts/0    ",
+-                    "R+   ",
+-                    "04:32",
+-                    "   0:00 ",
+-                    f"ps {' '.join(self.args)}",
+-                ),
+-            ]
++            rows.append({"user": "root", "pid": sshd_pid, "ppid": listener, "cpu": 0.0,
++                         "mem": mem(10944), "vsz": 17836, "rss": 10944, "tty": "?",
++                         "stat": "Ss", "start": start, "time": "0:00",
++                         "command": f"sshd: root@{where}", "comm": "sshd"})
++        # pam_systemd's user manager and its PAM helper (Debian 12 with
++        # libpam-systemd), started for every login session.
++        um = logins.user_manager_pid(self.protocol)
++        rows.append({"user": login_user, "pid": um, "ppid": 1, "cpu": 0.0,
++                     "mem": mem(10404), "vsz": 18916, "rss": 10404, "tty": "?",
++                     "stat": "Ss", "start": start, "time": "0:00",
++                     "command": "/lib/systemd/systemd --user", "comm": "systemd"})
++        rows.append({"user": login_user, "pid": um + 1, "ppid": um, "cpu": 0.0,
++                     "mem": mem(3104), "vsz": 103080, "rss": 3104, "tty": "?",
++                     "stat": "S", "start": start, "time": "0:00",
++                     "command": "(sd-pam)", "comm": "(sd-pam)"})
++        if interactive:
++            for n, sh in enumerate(shells):
++                rows.append({"user": str(sh.user["username"]), "pid": int(sh.pid),
++                             "ppid": int(sh.ppid), "cpu": 0.0, "mem": mem(4632),
++                             "vsz": 7972, "rss": 4632, "tty": tty,
++                             "stat": "Ss" if n == 0 else "S",
++                             "start": self._start(float(sh.start_time)), "time": "0:00",
++                             "command": "-bash", "comm": "bash"})
++        rows.append({"user": str(self.user["username"]), "pid": int(self.pid),
++                     "ppid": int(self.ppid), "cpu": 0.0, "mem": mem(4352),
++                     "vsz": 11084, "rss": 4352, "tty": tty, "stat": "R+" if interactive else "Rs",
++                     "start": self._start(time.time()), "time": "0:00",
++                     "command": " ".join(["ps", *self.args]), "comm": "ps"})
++        rows.sort(key=lambda r: r["pid"])
++        return rows
++
++    @staticmethod
++    def _hms(t: str) -> str:
++        m, s = (t.split(":") + ["0"])[:2]
++        m = int(m)
++        return f"{m // 60:02d}:{m % 60:02d}:{int(s):02d}"
+ 
+-        for i in range(len(output_array)):
+-            if i != 0:
+-                if "a" not in args and output_array[i][_user].strip() != user:
+-                    continue
+-                elif (
+-                    "a" not in args
+-                    and "x" not in args
+-                    and output_array[i][_tty].strip() != "pts/0"
+-                ):
+-                    continue
+-            line = [_pid, _tty, _time, _command]
+-            if "a" in args or "x" in args:
+-                line = [_pid, _tty, _stat, _time, _command]
+-            if "u" in args:
+-                line = [
+-                    _user,
+-                    _pid,
+-                    _cpu,
+-                    _mem,
+-                    _vsz,
+-                    _rss,
+-                    _tty,
+-                    _stat,
+-                    _start,
+-                    _time,
+-                    _command,
+-                ]
+-            s = "".join([output_array[i][x] for x in line])
+-            if "w" not in args:
++    def call(self) -> None:
++        user = str(self.user["username"])
++        opts = "".join(self.args)
++        bsd = bool(opts) and not opts.startswith("-")
++        if opts.startswith("-") and ("x" in opts or "u" in opts) and "e" not in opts:
++            bsd = True  # `ps -aux` is read as BSD `ps aux` by procps
++        flags = opts.lstrip("-")
++        rows = self._rows()
++
++        if bsd:
++            sel = [r for r in rows
++                   if ("a" in flags or r["user"] == user)
++                   and ("x" in flags or r["tty"] != "?")]
++            if "u" in flags:
++                fmt = ["user", "pid", "cpu", "mem", "vsz", "rss", "tty", "stat", "start", "bsdtime", "command"]
++            else:
++                fmt = ["pid", "tty", "stat", "bsdtime", "command"]
++        else:
++            if "e" in flags or "A" in flags:
++                sel = rows
++            else:
++                sel = [r for r in rows if r["user"] == user and r["tty"] == "pts/0"]
++            if "f" in flags:
++                fmt = ["uid", "pid", "ppid", "c", "stime", "tty", "time", "command"]
++            else:
++                fmt = ["pid", "tty", "time", "comm"]
++
++        head = {"user": "USER", "uid": "UID", "pid": "PID", "ppid": "PPID", "c": "C",
++                "cpu": "%CPU", "mem": "%MEM", "vsz": "VSZ", "rss": "RSS", "tty": "TTY",
++                "stat": "STAT", "start": "START", "stime": "STIME", "bsdtime": "TIME",
++                "time": "TIME", "command": "COMMAND" if bsd else "CMD", "comm": "CMD"}
++        # (width, right aligned)
++        spec = {"user": (8, False), "uid": (8, False), "pid": (7, True), "ppid": (7, True),
++                "c": (2, True), "cpu": (4, True), "mem": (4, True), "vsz": (6, True),
++                "rss": (5, True), "tty": (8, False), "stat": (4, False), "start": (5, False),
++                "stime": (5, False), "bsdtime": (6, True), "time": (8, True),
++                "command": (0, False), "comm": (0, False)}
++
++        def value(r: dict[str, Any], col: str) -> str:
++            if col in ("user", "uid"):
++                return self._user_col(r["user"])
++            if col == "cpu":
++                return f"{r['cpu']:.1f}"
++            if col == "mem":
++                return f"{r['mem']:.1f}"
++            if col == "c":
++                return str(int(r["cpu"]))
++            if col in ("start", "stime"):
++                return r["start"]
++            if col == "bsdtime":
++                return r["time"]
++            if col == "time":
++                return self._hms(r["time"])
++            return str(r[col])
++
++        def line(vals: list[str]) -> str:
++            out = ""
++            for col, v in zip(fmt, vals):
++                width, right = spec[col]
++                cell = v.rjust(width) if right else v.ljust(width)
++                if out:
++                    out += " "
++                out += cell if width else v
++            return out.rstrip() if fmt[-1] in ("command", "comm") and not vals[-1] else out
++
++        lines = [line([head[c] for c in fmt])]
++        lines += [line([value(r, c) for c in fmt]) for r in sel]
++        for s in lines:
++            # procps: lines are cut to the terminal width only on a terminal
++            if "w" not in flags and self.stdout_isatty():
+                 s = s[: self.columns()]
+             self.write(f"{s}\n")
+ 
+diff --git a/src/cowrie/commands/cat.py b/src/cowrie/commands/cat.py
+index 49a99ff..afdba7b 100644
+--- a/src/cowrie/commands/cat.py
++++ b/src/cowrie/commands/cat.py
+@@ -13,7 +13,7 @@ from __future__ import annotations
+ import getopt
+ 
+ from cowrie.shell.command import HoneyPotCommand
+-from cowrie.shell.fs import FileNotFound
++from cowrie.shell.fs import FileNotFound, ReadDenied
+ 
+ commands = {}
+ 
+@@ -66,6 +66,9 @@ class Command_cat(HoneyPotCommand):
+                 try:
+                     contents = self.fs.file_contents(pname)
+                     self.output(contents)
++                except ReadDenied:
++                    self.errorWrite(f"cat: {arg}: Permission denied\n")
++                    self.exit_code = 1
+                 except FileNotFound:
+                     self.errorWrite(f"cat: {arg}: No such file or directory\n")
+                     # Like GNU cat, carry on with the rest but exit 1.
+diff --git a/src/cowrie/commands/fs.py b/src/cowrie/commands/fs.py
+index dcb54a8..8b5e804 100644
+--- a/src/cowrie/commands/fs.py
++++ b/src/cowrie/commands/fs.py
+@@ -54,6 +54,10 @@ class Command_grep(HoneyPotCommand):
+         messages and -c prefixes."""
+         try:
+             contents = self.fs.file_contents(path)
++        except fs.ReadDenied:
++            self.errorWrite(f"grep: {name}: Permission denied\n")
++            self.errored = True
++            return
+         except Exception:
+             self.errorWrite(f"grep: {name}: No such file or directory\n")
+             self.errored = True
+@@ -334,6 +338,12 @@ class _HeadTail(HoneyPotCommand):
+             return
+         try:
+             contents = self.fs.file_contents(path)
++        except fs.ReadDenied:
++            self.errorWrite(
++                f"{self.name}: cannot open '{name}' for reading: Permission denied\n"
++            )
++            self.exit_code = 1
++            return
+         except fs.FileNotFound:
+             self.errorWrite(
+                 f"{self.name}: cannot open '{name}' for reading: "
+@@ -433,6 +443,12 @@ class Command_cd(HoneyPotCommand):
+             )
+             self.exit_code = 1
+             return
++        if not self.fs.permitted(newpath, "x", self.user):
++            self.errorWrite(
++                f"{self.shell.error_prefix()}cd: {pname}: Permission denied\n"
++            )
++            self.exit_code = 1
++            return
+         # cd is a builtin: it changes the running shell's directory, not this
+         # command process's own.
+         self.shell.cwd = newpath
+diff --git a/src/cowrie/commands/ifconfig.py b/src/cowrie/commands/ifconfig.py
+index 631e0d9..5efc3df 100644
+--- a/src/cowrie/commands/ifconfig.py
++++ b/src/cowrie/commands/ifconfig.py
+@@ -2,97 +2,78 @@
+ # SPDX-FileCopyrightText: 2015-2026 Michel Oosterhof <michel@oosterhof.net>
+ #
+ # SPDX-License-Identifier: BSD-3-Clause
++"""ifconfig from net-tools 2.10 (Debian 12): lib/interface.c ife_print_long().
+ 
+-from __future__ import annotations
++Values (address, MAC, counters) come from cowrie.shell.sockets.host_net, the
++same ones ip and netstat show.
++"""
+ 
+-import time
+-from random import randint, randrange
++from __future__ import annotations
+ 
++from cowrie.shell import sockets
+ from cowrie.shell.command import HoneyPotCommand
+ 
+-init_time = time.time()
+-
+-HWaddr = f"{randint(0, 255):02x}:{randint(0, 255):02x}:{randint(0, 255):02x}:{randint(0, 255):02x}:{randint(0, 255):02x}:{randint(0, 255):02x}"
+-inet6 = f"fe{randint(0, 255):02x}::{randrange(111, 888):02x}:{randint(0, 255):02x}ff:fe{randint(0, 255):02x}:{randint(0, 255):02x}01/64"
+-
+-base_rx_bytes = randrange(50000000, 150000000)
+-base_tx_bytes = randrange(5000000, 50000000)
+-base_lo_bytes = randrange(10000000, 80000000)
+-
+-rx_rate = randrange(100, 300)
+-tx_rate = randrange(200, 800)
+-lo_rate = randrange(10, 50)
+-avg_packet_size = randrange(500, 1500)
+-
+ commands = {}
+ 
+ 
+-class Command_ifconfig(HoneyPotCommand):
+-    @staticmethod
+-    def calculate_packets(byte_count: int) -> int:
+-        return int(byte_count / avg_packet_size)
+-
+-    @staticmethod
+-    def convert_bytes_to_mx(bytes_eth0: int) -> str:
+-        mb = float(bytes_eth0) / 1000 / 1000
+-        return f"{mb:.1f}"
+-
+-    def calculate_rx(self) -> tuple[int, str]:
+-        session_uptime = time.time() - self.protocol.logintime
+-        session_rx = int(session_uptime * rx_rate)
++def scaled(n: int) -> str:
++    """interface.c: tenths, binary units, truncated."""
++    short = n * 10
++    ext = "B"
++    for limit, unit in ((1 << 40, "TiB"), (1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")):
++        if n > limit:
++            short //= limit
++            ext = unit
++            break
++    return f"{short // 10}.{short % 10} {ext}"
+ 
+-        rx_bytes = base_rx_bytes + session_rx
+-        return rx_bytes, self.convert_bytes_to_mx(rx_bytes)
+ 
+-    def calculate_tx(self) -> tuple[int, str]:
+-        session_uptime = time.time() - self.protocol.logintime
+-        session_tx = int(session_uptime * tx_rate)
+-
+-        tx_bytes = base_tx_bytes + session_tx
+-        return tx_bytes, self.convert_bytes_to_mx(tx_bytes)
+-
+-    def calculate_lo(self) -> tuple[int, str]:
+-        session_uptime = time.time() - self.protocol.logintime
+-        session_lo = int(session_uptime * lo_rate)
+-
+-        lo_bytes = base_lo_bytes + session_lo
+-        return lo_bytes, self.convert_bytes_to_mx(lo_bytes)
++class Command_ifconfig(HoneyPotCommand):
++    def eth0(self, n: dict) -> str:
++        return (
++            "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n"
++            f"        inet {n['ip']}  netmask {n['netmask']}  broadcast {n['broadcast']}\n"
++            f"        inet6 {n['ll6']}  prefixlen 64  scopeid 0x20<link>\n"
++            f"        ether {n['mac']}  txqueuelen 1000  (Ethernet)\n"
++            f"        RX packets {n['rx_packets']}  bytes {n['rx_bytes']} ({scaled(n['rx_bytes'])})\n"
++            "        RX errors 0  dropped 0  overruns 0  frame 0\n"
++            f"        TX packets {n['tx_packets']}  bytes {n['tx_bytes']} ({scaled(n['tx_bytes'])})\n"
++            "        TX errors 0  dropped 0 overruns 0  carrier 0  collisions 0\n"
++            "\n"
++        )
++
++    def lo(self, n: dict) -> str:
++        return (
++            "lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536\n"
++            "        inet 127.0.0.1  netmask 255.0.0.0\n"
++            "        inet6 ::1  prefixlen 128  scopeid 0x10<host>\n"
++            "        loop  txqueuelen 1000  (Local Loopback)\n"
++            f"        RX packets {n['lo_packets']}  bytes {n['lo_bytes']} ({scaled(n['lo_bytes'])})\n"
++            "        RX errors 0  dropped 0  overruns 0  frame 0\n"
++            f"        TX packets {n['lo_packets']}  bytes {n['lo_bytes']} ({scaled(n['lo_bytes'])})\n"
++            "        TX errors 0  dropped 0 overruns 0  carrier 0  collisions 0\n"
++            "\n"
++        )
+ 
+     def call(self) -> None:
+-        rx_bytes_eth0, rx_mb_eth0 = self.calculate_rx()
+-        tx_bytes_eth0, tx_mb_eth0 = self.calculate_tx()
+-        lo_bytes, lo_mb = self.calculate_lo()
+-
+-        rx_packets = self.calculate_packets(rx_bytes_eth0)
+-        tx_packets = self.calculate_packets(tx_bytes_eth0)
+-        lo_packets = self.calculate_packets(lo_bytes)
+-
+-        inet6_gua = ""
+-        if self.protocol.kippoIPv6:
+-            inet6_gua = (
+-                f"\n          inet6 addr: {self.protocol.kippoIPv6}/64 Scope:Global"
+-            )
+-
+-        result = f"""eth0      Link encap:Ethernet  HWaddr {HWaddr}
+-          inet addr:{self.protocol.kippoIP}  Bcast:{self.protocol.kippoIP.rsplit(".", 1)[0]}.255  Mask:255.255.255.0
+-          inet6 addr: {inet6} Scope:Link{inet6_gua}
+-          UP BROADCAST RUNNING MULTICAST  MTU:1500  Metric:1
+-          RX packets:{rx_packets} errors:0 dropped:0 overruns:0 frame:0
+-          TX packets:{tx_packets} errors:0 dropped:0 overruns:0 carrier:0
+-          collisions:0 txqueuelen:1000
+-          RX bytes:{rx_bytes_eth0} ({rx_mb_eth0} MB)  TX bytes:{tx_bytes_eth0} ({tx_mb_eth0} MB)
+-
+-
+-lo        Link encap:Local Loopback
+-          inet addr:127.0.0.1  Mask:255.0.0.0
+-          inet6 addr: ::1/128 Scope:Host
+-          UP LOOPBACK RUNNING  MTU:65536  Metric:1
+-          RX packets:{lo_packets} errors:0 dropped:0 overruns:0 frame:0
+-          TX packets:{lo_packets} errors:0 dropped:0 overruns:0 carrier:0
+-          collisions:0 txqueuelen:0
+-          RX bytes:{lo_bytes} ({lo_mb} MB)  TX bytes:{lo_bytes} ({lo_mb} MB)"""
+-        self.write(f"{result}\n")
++        n = sockets.host_net(self.protocol)
++        names = [a for a in self.args if not a.startswith("-")]
++        if not names:
++            self.write(self.eth0(n) + self.lo(n))
++            return
++        name = names[0]
++        if name == "eth0":
++            self.write(self.eth0(n))
++        elif name == "lo":
++            self.write(self.lo(n))
++        elif len(names) > 1 and self.user["uid"] != 0:
++            self.errorWrite("SIOCSIFADDR: Operation not permitted\n")
++            self.exit_code = 1
++        elif len(names) == 1:
++            self.errorWrite(f"{name}: error fetching interface information: Device not found\n")
++            self.exit_code = 1
+ 
+ 
+ commands["/sbin/ifconfig"] = Command_ifconfig
++commands["/usr/sbin/ifconfig"] = Command_ifconfig
+ commands["ifconfig"] = Command_ifconfig
+diff --git a/src/cowrie/commands/ip.py b/src/cowrie/commands/ip.py
+new file mode 100644
+index 0000000..a367a76
+--- /dev/null
++++ b/src/cowrie/commands/ip.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""ip (iproute2 6.1, Debian 12): addr, link, route, as `ip` prints them."""
++
++from __future__ import annotations
++
++from cowrie.shell import sockets
++from cowrie.shell.command import HoneyPotCommand
++
++commands = {}
++
++OBJECTS = {
++    "a": "addr", "ad": "addr", "add": "addr", "addr": "addr", "addre": "addr",
++    "addres": "addr", "address": "addr",
++    "l": "link", "li": "link", "lin": "link", "link": "link",
++    "r": "route", "ro": "route", "rou": "route", "rout": "route", "route": "route",
++}
++
++
++class Command_ip(HoneyPotCommand):
++    def call(self) -> None:
++        args = [a for a in self.args if not a.startswith("-")]
++        opts = [a for a in self.args if a.startswith("-")]
++        if not args:
++            self.errorWrite(
++                "Usage: ip [ OPTIONS ] OBJECT { COMMAND | help }\n"
++                "       ip [ -force ] -batch filename\n"
++                "where  OBJECT := { address | addrlabel | amt | fou | help | ila | ioam | l2tp |\n"
++                "                   link | macsec | maddress | monitor | mptcp | mroute | mrule |\n"
++                "                   neighbor | neighbour | netconf | netns | nexthop | ntable |\n"
++                "                   ntbl | route | rule | sr | tap | tcpmetrics |\n"
++                "                   token | tunnel | tuntap | vrf | xfrm }\n"
++            )
++            self.exit_code = 255
++            return
++        obj = OBJECTS.get(args[0])
++        if obj is None:
++            self.errorWrite(f'Object "{args[0]}" is unknown, try "ip help".\n')
++            self.exit_code = 1
++            return
++        n = sockets.host_net(self.protocol)
++        brief = any(o in ("-br", "-brief") for o in opts)
++        if obj == "route":
++            self.write(f"default via {n['gateway']} dev eth0 \n")
++            self.write(
++                f"{n['network']}/24 dev eth0 proto kernel scope link src {n['ip']} \n"
++            )
++            return
++        if brief:
++            if obj == "addr":
++                self.write("lo               UNKNOWN        127.0.0.1/8 ::1/128 \n")
++                self.write(f"eth0             UP             {n['ip']}/24 {n['ll6']}/64 \n")
++            else:
++                self.write("lo               UNKNOWN        00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP> \n")
++                self.write(f"eth0             UP             {n['mac']} <BROADCAST,MULTICAST,UP,LOWER_UP> \n")
++            return
++        self.write(
++            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN "
++            "mode DEFAULT group default qlen 1000\n" if obj == "link" else
++            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN "
++            "group default qlen 1000\n"
++        )
++        self.write("    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n")
++        if obj == "addr":
++            self.write("    inet 127.0.0.1/8 scope host lo\n")
++            self.write("       valid_lft forever preferred_lft forever\n")
++            self.write("    inet6 ::1/128 scope host \n")
++            self.write("       valid_lft forever preferred_lft forever\n")
++        mode = "mode DEFAULT " if obj == "link" else ""
++        self.write(
++            "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel "
++            f"state UP {mode}group default qlen 1000\n"
++        )
++        self.write(f"    link/ether {n['mac']} brd ff:ff:ff:ff:ff:ff\n")
++        if obj == "addr":
++            left = n["lease_left"]
++            self.write(
++                f"    inet {n['ip']}/24 brd {n['broadcast']} scope global dynamic eth0\n"
++            )
++            self.write(f"       valid_lft {left}sec preferred_lft {left}sec\n")
++            self.write(f"    inet6 {n['ll6']}/64 scope link \n")
++            self.write("       valid_lft forever preferred_lft forever\n")
++
++
++commands["/usr/sbin/ip"] = Command_ip
++commands["/sbin/ip"] = Command_ip
++commands["/usr/bin/ip"] = Command_ip
++commands["/bin/ip"] = Command_ip
++commands["ip"] = Command_ip
+diff --git a/src/cowrie/commands/ls.py b/src/cowrie/commands/ls.py
+index 0e859b3..8547e47 100644
+--- a/src/cowrie/commands/ls.py
++++ b/src/cowrie/commands/ls.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import getopt
++import math
+ import posixpath
+ import stat
+ import time
+@@ -16,8 +17,19 @@ from cowrie.shell.pwd import Group, Passwd
+ 
+ commands = {}
+ 
++SIX_MONTHS = 31556952 // 2  # GNU ls: (365.2425 * 24 * 60 * 60) / 2
++
+ 
+ class Command_ls(HoneyPotCommand):
++    """GNU coreutils ls (Debian 12), C locale.
++
++    -l prints a "total" line, real link counts (2 + subdirectories for a
++    directory), and the default time style: "Nov 27 02:30" within six months,
++    "Sep 14  2023" otherwise. Several operands are listed as GNU ls does:
++    plain files first, then each directory under a "name:" header. Without
++    -l, names are laid out in columns, top to bottom.
++    """
++
+     # GNU ls treats a failed write as serious trouble.
+     closed_stdout_status = 2
+ 
+@@ -38,11 +50,11 @@ class Command_ls(HoneyPotCommand):
+             return group
+ 
+     def call(self) -> None:
+-        path = self.cwd
+-        paths = []
+         self.showHidden = False
++        self.showAlmostAll = False
+         self.showDirectories = False
+         self.showHumanReadable = False
++        self.onePerLine = False
+         func = self.do_ls_normal
+ 
+         # Parse options or display no files
+@@ -50,35 +62,86 @@ class Command_ls(HoneyPotCommand):
+             opts, args = getopt.gnu_getopt(
+                 self.args,
+                 "1@ABCFGHLOPRSTUWabcdefghiklmnopqrstuvwx",
+-                ["help", "version", "param"],
++                ["help", "version", "param", "all", "almost-all", "human-readable", "directory"],
+             )
+         except getopt.GetoptError as err:
+             self.errorWrite(f"ls: {err}\n")
+             self.errorWrite("Try 'ls --help' for more information.\n")
++            self.exit_code = 2
+             return
+         for x, _a in opts:
+-            if x in ("-l"):
++            if x in ("-l", "-n", "-g", "-o"):
+                 func = self.do_ls_l
+-            if x in ("-h"):
++            if x in ("-h", "--human-readable"):
+                 self.showHumanReadable = True
+-
+-            if x in ("-a"):
++            if x in ("-a", "--all"):
+                 self.showHidden = True
+-            if x in ("-d"):
++            if x in ("-A", "--almost-all"):
++                self.showAlmostAll = True
++            if x in ("-d", "--directory"):
+                 self.showDirectories = True
++            if x == "-1":
++                self.onePerLine = True
++
++        if not args:
++            func(self.cwd, self.cwd)
++            return
+ 
++        files, dirs = [], []
+         for arg in args:
+             resolved = self.protocol.fs.resolve_path(arg, self.cwd)
+             # bash expands ~ before ls runs, so ls names it by the expanded path
+-            paths.append((resolved, resolved if arg.startswith("~") else arg))
+-
+-        if not paths:
+-            func(path, path)
+-        else:
+-            for path, name in paths:
+-                func(path, name)
+-
+-    def get_dir_files(self, path, name):
++            name = resolved if arg.startswith("~") else arg
++            parent = posixpath.dirname(resolved.rstrip("/")) or "/"
++            if not self.protocol.fs.permitted(parent, "x", self.user) or (
++                parent != resolved and not self.protocol.fs.permitted(parent, "r", self.user)
++                and not self.protocol.fs.permitted(parent, "x", self.user)
++            ):
++                self.errorWrite(f"ls: cannot access '{name}': Permission denied\n")
++                self.exit_code = 2
++                continue
++            if not self.protocol.fs.lexists(resolved):
++                self.errorWrite(f"ls: cannot access '{name}': No such file or directory\n")
++                self.exit_code = 2
++                continue
++            # GNU ls: a symlink named on the command line is listed as the
++            # link itself under -l/-d, and followed otherwise.
++            node = self.protocol.fs.getfile(resolved, follow_symlinks=False)
++            is_link = node is not None and node[fs.A_TYPE] == fs.T_LINK
++            if is_link and (func == self.do_ls_l or self.showDirectories):
++                files.append((resolved, name))
++            elif self.protocol.fs.isdir(resolved) and not self.showDirectories:
++                dirs.append((resolved, name))
++            else:
++                files.append((resolved, name))
++
++        # Plain files first, as one listing; then each directory.
++        if files:
++            func(None, None, operands=files)
++        headers = len(files) + len(dirs) > 1 or self.exit_code != 0
++        for i, (path, name) in enumerate(sorted(dirs, key=lambda d: d[1])):
++            if headers:
++                if files or i:
++                    self.write("\n")
++                self.write(f"{name}:\n")
++            func(path, name)
++
++    def get_dir_files(self, path, name, operands=None):
++        if operands is not None:
++            out = []
++            for p, n in operands:
++                f = self.protocol.fs.getfile(p, follow_symlinks=False)[:]
++                f[fs.A_NAME] = n
++                out.append(self._shown(f, posixpath.dirname(p.rstrip("/")) or "/"))
++            return sorted(out, key=lambda f: f[fs.A_NAME])
++        if (
++            self.protocol.fs.isdir(path)
++            and not self.showDirectories
++            and not self.protocol.fs.permitted(path, "r", self.user)
++        ):
++            self.errorWrite(f"ls: cannot open directory '{name}': Permission denied\n")
++            self.exit_code = 2
++            return None
+         try:
+             if self.protocol.fs.isdir(path) and not self.showDirectories:
+                 files = self.protocol.fs.get_path(path)[:]
+@@ -91,9 +154,10 @@ class Command_ls(HoneyPotCommand):
+                         dotdot = self.protocol.fs.getfile(path)[:]
+                     dotdot[fs.A_NAME] = ".."
+                     files.append(dotdot)
+-                else:
++                elif not self.showAlmostAll:
+                     files = [x for x in files if not x[fs.A_NAME].startswith(".")]
+-                files.sort()
++                files.sort(key=lambda f: f[fs.A_NAME])
++                files = [self._shown(f, path) for f in files]
+             else:
+                 file = self.protocol.fs.getfile(path)[:]
+                 file[fs.A_NAME] = name
+@@ -101,130 +165,166 @@ class Command_ls(HoneyPotCommand):
+         except Exception:
+             self.errorWrite(f"ls: cannot access '{name}': No such file or directory\n")
+             self.exit_code = 2
+-            return
++            return None
+         return files
+ 
+-    def do_ls_normal(self, path: str, name: str) -> None:
+-        files = self.get_dir_files(path, name)
+-        if not files:
+-            return
++    def _shown(self, f, linkdir: str):
++        """A link's entry with its target as readlink(1) would print it."""
++        if f[fs.A_TYPE] == fs.T_LINK and f[fs.A_TARGET]:
++            f = f[:]
++            f[fs.A_TARGET] = self.protocol.fs.shown_target(str(f[fs.A_TARGET]), linkdir)
++        return f
+ 
+-        line = [x[fs.A_NAME] for x in files]
+-        if not line:
++    def do_ls_normal(self, path, name, operands=None) -> None:
++        files = self.get_dir_files(path, name, operands)
++        if not files:
+             return
+-        maxlen = max(len(x) for x in line)
+-
++        names = [x[fs.A_NAME] for x in files]
+         try:
+-            wincols = self.protocol.user.windowSize[1]
+-        except AttributeError:
++            wincols = int(self.protocol.user.windowSize[1])
++        except (AttributeError, TypeError, ValueError, IndexError):
+             wincols = 80
+-
+-        # Names are padded to the column width only when another name follows
+-        # on the same line, so no line ends in spaces.
+-        perline = max(1, wincols // (maxlen + 1))
+-        for start in range(0, len(line), perline):
+-            row = line[start : start + perline]
+-            self.write("".join(f.ljust(maxlen + 1) for f in row[:-1]) + row[-1] + "\n")
+-
+-    def do_ls_l(self, path: str, name: str) -> None:
+-        """
+-        Display detailed information about files
+-        Mimics the output of GNU ls -l and supports the following options:
+-        -a, -h
+-
+-        :param path: The path to list
+-        :param name: The path as the command line named it
+-        """
+-        files = self.get_dir_files(path, name)
++        if self.onePerLine or not self.stdout_isatty():  # GNU ls: -1 when not a tty
++            for n in names:
++                self.write(n + "\n")
++            return
++        # GNU ls -C: the most columns that fit, filled top to bottom,
++        # two spaces between columns.
++        count = len(names)
++        rows = count
++        for cols in range(min(count, max(1, wincols // 3)), 0, -1):
++            r = math.ceil(count / cols)
++            widths = [
++                max(len(n) for n in names[c * r : (c + 1) * r])
++                for c in range(math.ceil(count / r))
++            ]
++            if sum(w + 2 for w in widths[:-1]) + widths[-1] < wincols:
++                rows = r
++                break
++        cols = math.ceil(count / rows)
++        widths = [max(len(n) for n in names[c * rows : (c + 1) * rows]) for c in range(cols)]
++        for r in range(rows):
++            cells = [(c, names[c * rows + r]) for c in range(cols) if c * rows + r < count]
++            line = ""
++            for k, (c, n) in enumerate(cells):
++                line += n if k == len(cells) - 1 else n.ljust(widths[c] + 2)
++            self.write(line + "\n")
++
++    @staticmethod
++    def _nlink(f) -> int:
++        if f[fs.A_TYPE] == fs.T_DIR:
++            children = f[fs.A_CONTENTS] if isinstance(f[fs.A_CONTENTS], list) else []
++            return 2 + sum(1 for c in children if c[fs.A_TYPE] == fs.T_DIR)
++        return 1
++
++    @staticmethod
++    def _size(f) -> int:
++        if f[fs.A_TYPE] == fs.T_DIR and not f[fs.A_SIZE]:
++            return 4096
++        return int(f[fs.A_SIZE])
++
++    def _blocks(self, f) -> int:
++        """1K blocks as ext4 allocates them (4K each); fast symlinks use none."""
++        if f[fs.A_TYPE] == fs.T_LINK:
++            return 0
++        return math.ceil(self._size(f) / 4096) * 4
++
++    @staticmethod
++    def _human(size: float) -> str:
++        """GNU ls -h: powers of 1024, rounded up, one decimal below 10."""
++        if size < 1024:
++            return str(int(size))
++        for unit in "KMGTPE":
++            size = size / 1024
++            if size < 1024 or unit == "E":
++                if size < 10:
++                    return f"{math.ceil(size * 10) / 10:.1f}{unit}"
++                return f"{math.ceil(size)}{unit}"
++        return str(size)
++
++    @staticmethod
++    def _mtime(t: float) -> str:
++        now = time.time()
++        lt = time.localtime(t)
++        day = str(lt.tm_mday).rjust(2)
++        if now - SIX_MONTHS < t <= now + 60:
++            return time.strftime("%b ", lt) + day + time.strftime(" %H:%M", lt)
++        return time.strftime("%b ", lt) + day + time.strftime("  %Y", lt)
++
++    def do_ls_l(self, path, name, operands=None) -> None:
++        files = self.get_dir_files(path, name, operands)
+         if not files:
+             return
+-        # Create a list to hold formatted sizes for display
+-        formatted_sizes = []
+-        filesize_str_extent = 0
+-        if len(files):
+-            filesize_str_extent = max(len(str(x[fs.A_SIZE])) for x in files)
++        if operands is None and self.protocol.fs.isdir(path) and not self.showDirectories:
++            total = sum(self._blocks(f) for f in files)
+             if self.showHumanReadable:
+-                for x in files:
+-                    size = x[fs.A_SIZE]  # Original size
+-                    if size >= 1024 * 1024 * 1024:
+-                        formatted_size = f"{size / 1024 / 1024 / 1024:.1f}G"
+-                    elif size >= 1024 * 1024:
+-                        formatted_size = f"{size / 1024 / 1024:.1f}M"
+-                    elif size >= 1024:
+-                        formatted_size = f"{size / 1024:.1f}K"
+-                    else:
+-                        formatted_size = str(size)
+-
+-                    formatted_sizes.append(formatted_size)
+-                # Recalculate the extent with the formatted sizes
+-                filesize_str_extent = max(len(size) for size in formatted_sizes)
++                self.write(f"total {self._human(total * 1024)}\n")
+             else:
+-                formatted_sizes = [str(x[fs.A_SIZE]) for x in files]
+-
+-        user_name_str_extent = 0
+-        if len(files):
+-            user_name_str_extent = max(len(self.uid2name(x[fs.A_UID])) for x in files)
+-
+-        group_name_str_extent = 0
+-        if len(files):
+-            group_name_str_extent = max(len(self.gid2name(x[fs.A_GID])) for x in files)
++                self.write(f"total {total}\n")
++
++        sizes = [
++            self._human(self._size(x)) if self.showHumanReadable else str(self._size(x))
++            for x in files
++        ]
++        links = [str(self._nlink(x)) for x in files]
++        size_w = max(len(s) for s in sizes)
++        link_w = max(len(s) for s in links)
++        user_w = max(len(self.uid2name(x[fs.A_UID])) for x in files)
++        group_w = max(len(self.gid2name(x[fs.A_GID])) for x in files)
+ 
+         for i, file in enumerate(files):
++            mode = file[fs.A_MODE]
+             perms = ["-"] * 10
+-            if file[fs.A_MODE] & stat.S_IRUSR:
++            if mode & stat.S_IRUSR:
+                 perms[1] = "r"
+-            if file[fs.A_MODE] & stat.S_IWUSR:
++            if mode & stat.S_IWUSR:
+                 perms[2] = "w"
+-            if file[fs.A_MODE] & stat.S_IXUSR:
++            if mode & stat.S_IXUSR:
+                 perms[3] = "x"
+-            if file[fs.A_MODE] & stat.S_ISUID:
+-                perms[3] = "S"
+-            if file[fs.A_MODE] & stat.S_IXUSR and file[fs.A_MODE] & stat.S_ISUID:
+-                perms[3] = "s"
+-
+-            if file[fs.A_MODE] & stat.S_IRGRP:
++            if mode & stat.S_ISUID:
++                perms[3] = "s" if mode & stat.S_IXUSR else "S"
++            if mode & stat.S_IRGRP:
+                 perms[4] = "r"
+-            if file[fs.A_MODE] & stat.S_IWGRP:
++            if mode & stat.S_IWGRP:
+                 perms[5] = "w"
+-            if file[fs.A_MODE] & stat.S_IXGRP:
++            if mode & stat.S_IXGRP:
+                 perms[6] = "x"
+-            if file[fs.A_MODE] & stat.S_ISGID:
+-                perms[6] = "S"
+-            if file[fs.A_MODE] & stat.S_IXGRP and file[fs.A_MODE] & stat.S_ISGID:
+-                perms[6] = "s"
+-
+-            if file[fs.A_MODE] & stat.S_IROTH:
++            if mode & stat.S_ISGID:
++                perms[6] = "s" if mode & stat.S_IXGRP else "S"
++            if mode & stat.S_IROTH:
+                 perms[7] = "r"
+-            if file[fs.A_MODE] & stat.S_IWOTH:
++            if mode & stat.S_IWOTH:
+                 perms[8] = "w"
+-            if file[fs.A_MODE] & stat.S_IXOTH:
++            if mode & stat.S_IXOTH:
+                 perms[9] = "x"
+-            if file[fs.A_MODE] & stat.S_ISVTX:
+-                perms[9] = "T"
+-            if file[fs.A_MODE] & stat.S_IXOTH and file[fs.A_MODE] & stat.S_ISVTX:
+-                perms[9] = "t"
++            if mode & stat.S_ISVTX:
++                perms[9] = "t" if mode & stat.S_IXOTH else "T"
+ 
+             linktarget = ""
+-
+             if file[fs.A_TYPE] == fs.T_DIR:
+                 perms[0] = "d"
+             elif file[fs.A_TYPE] == fs.T_LINK:
+                 perms[0] = "l"
+                 linktarget = f" -> {file[fs.A_TARGET]}"
+-
+-            permstr = "".join(perms)
+-            ctime = time.localtime(file[fs.A_CTIME])
+-
+-            line = "{} 1 {} {} {} {} {}{}".format(
+-                permstr,
+-                self.uid2name(file[fs.A_UID]).ljust(user_name_str_extent),
+-                self.gid2name(file[fs.A_GID]).ljust(group_name_str_extent),
+-                formatted_sizes[i].rjust(filesize_str_extent),
+-                time.strftime("%Y-%m-%d %H:%M", ctime),
++            elif file[fs.A_TYPE] == fs.T_SOCK:
++                perms[0] = "s"
++            elif file[fs.A_TYPE] == fs.T_CHR:
++                perms[0] = "c"
++            elif file[fs.A_TYPE] == fs.T_BLK:
++                perms[0] = "b"
++            elif file[fs.A_TYPE] == fs.T_FIFO:
++                perms[0] = "p"
++
++            line = "{} {} {} {} {} {} {}{}".format(
++                "".join(perms),
++                links[i].rjust(link_w),
++                self.uid2name(file[fs.A_UID]).ljust(user_w),
++                self.gid2name(file[fs.A_GID]).ljust(group_w),
++                sizes[i].rjust(size_w),
++                self._mtime(file[fs.A_CTIME]),
+                 file[fs.A_NAME],
+                 linktarget,
+             )
+-
+             self.write(f"{line}\n")
+ 
+ 
+diff --git a/src/cowrie/commands/netstat.py b/src/cowrie/commands/netstat.py
+index a4ca5b8..60b97b9 100644
+--- a/src/cowrie/commands/netstat.py
++++ b/src/cowrie/commands/netstat.py
+@@ -7,8 +7,9 @@
+ from __future__ import annotations
+ 
+ import ipaddress
+-import socket
++from typing import Any
+ 
++from cowrie.shell import sockets
+ from cowrie.shell.command import HoneyPotCommand
+ 
+ commands = {}
+@@ -16,10 +17,10 @@ commands = {}
+ 
+ class Command_netstat(HoneyPotCommand):
+     def show_version(self) -> None:
+-        self.write("net-tools 1.60\n")
+-        self.write("netstat 1.42 (2001-04-15)\n")
++        # net-tools 2.10 (Debian 12): netstat.c version() prints Release and Signature
++        self.write("net-tools 2.10\n")
+         self.write(
+-            "Fred Baumgarten, Alan Cox, Bernd Eckenfels, Phil Blundell, Tuan Hoang and others\n"
++            "Fred Baumgarten, Alan Cox, Bernd Eckenfels, Phil Blundell, Tuan Hoang, Brian Micek and others\n"
+         )
+         self.write("+NEW_ADDRT +RTF_IRTT +RTF_REJECT +FW_MASQUERADE +I18N\n")
+         self.write(
+@@ -130,97 +131,104 @@ usage: netstat [-vWeenNcCF] [<Af>] -r         netstat {-V|--version|-h|--help}
+         for dest, nh, flag, met, ref, use, iface in rows:
+             self.write(f"{dest:<31}{nh:<27}{flag:<5}{met:<4}{ref:<5}{use:<4}{iface}\n")
+ 
+-    def do_netstat_normal(self) -> None:
+-        self.write(
+-            """Active Internet connections (w/o servers)
+-Proto Recv-Q Send-Q Local Address           Foreign Address         State\n"""
+-        )
+-        s_name = self.protocol.hostname
+-        c_port = str(self.protocol.realClientPort)
++    def _addr(self, family: int, addr: str, port: Any, proto: str) -> str:
++        """lib/inet*.c + netstat.c addr_do_one: host:port, names unless -n."""
+         if self.show_numeric:
+-            s_port = "22"
+-            c_name = str(self.protocol.clientIP)
+-            s_name = str(self.protocol.kippoIP)
++            host = addr
++        elif addr in ("127.0.0.1", "::1"):
++            host = "localhost"
++        elif addr == "::":
++            host = "[::]"
+         else:
+-            s_port = "ssh"
+-            try:
+-                c_name = socket.gethostbyaddr(self.protocol.clientIP)[0][:17]
+-            except Exception:
+-                c_name = self.protocol.clientIP
+-        if self.show_listen or self.show_all:
+-            self.write(
+-                "tcp        0      0 *:ssh                   *:*                     LISTEN\n"
+-            )
+-        if not self.show_listen or self.show_all:
+-            line = "tcp        0    308 {}:{}{}{}:{}{}{}".format(
+-                s_name,
+-                s_port,
+-                " " * (24 - len(s_name + s_port) - 1),
+-                c_name,
+-                c_port,
+-                " " * (24 - len(c_name + c_port) - 1),
+-                "ESTABLISHED",
+-            )
+-            self.write(f"{line}\n")
+-        if self.show_listen or self.show_all:
+-            self.write(
+-                "tcp6       0      0 [::]:ssh                [::]:*                  LISTEN\n"
+-            )
+-        self.write(
+-            """Active UNIX domain sockets (only servers)
+-Proto RefCnt Flags       Type       State         I-Node   Path\n"""
+-        )
+-        if self.show_listen:
+-            self.write(
+-                """unix  2      [ ACC ]     STREAM     LISTENING     8969     /var/run/acpid.socket
+-unix  2      [ ACC ]     STREAM     LISTENING     6807     @/com/ubuntu/upstart
+-unix  2      [ ACC ]     STREAM     LISTENING     7299     /var/run/dbus/system_bus_socket
+-unix  2      [ ACC ]     SEQPACKET  LISTENING     7159     /run/udev/control\n"""
+-            )
+-        elif self.show_all:
+-            self.write(
+-                """unix  2      [ ACC ]     STREAM     LISTENING     8969     /var/run/acpid.socket
+-unix  4      [ ]         DGRAM                    7445     /dev/log
+-unix  2      [ ACC ]     STREAM     LISTENING     6807     @/com/ubuntu/upstart
+-unix  2      [ ACC ]     STREAM     LISTENING     7299     /var/run/dbus/system_bus_socket
+-unix  2      [ ACC ]     SEQPACKET  LISTENING     7159     /run/udev/control
+-unix  3      [ ]         STREAM     CONNECTED     7323
+-unix  3      [ ]         STREAM     CONNECTED     7348     /var/run/dbus/system_bus_socket
+-unix  3      [ ]         STREAM     CONNECTED     7330
+-unix  2      [ ]         DGRAM                    8966
+-unix  3      [ ]         STREAM     CONNECTED     7424     /var/run/dbus/system_bus_socket
+-unix  3      [ ]         STREAM     CONNECTED     7140
+-unix  3      [ ]         STREAM     CONNECTED     7145     @/com/ubuntu/upstart
+-unix  3      [ ]         DGRAM                    7199
+-unix  3      [ ]         STREAM     CONNECTED     7347
+-unix  3      [ ]         STREAM     CONNECTED     8594
+-unix  3      [ ]         STREAM     CONNECTED     7331
+-unix  3      [ ]         STREAM     CONNECTED     7364     @/com/ubuntu/upstart
+-unix  3      [ ]         STREAM     CONNECTED     7423
+-unix  3      [ ]         DGRAM                    7198
+-unix  2      [ ]         DGRAM                    9570
+-unix  3      [ ]         STREAM     CONNECTED     8619     @/com/ubuntu/upstart\n"""
+-            )
++            host = addr
++        if port == "*":
++            sport = "*"
++        elif self.show_numeric:
++            sport = str(port)
+         else:
++            sport = sockets.SERVICES.get(int(port), str(port))
++        if len(host) + len(sport) > 22:  # 23 columns, not -W
++            sport = sport[: min(len(sport), 22 - 4)]
++            host = host[: 22 - len(sport)]
++        return f"{host}:{sport}"
++
++    def _prog(self, owner: tuple) -> str:
++        """prg_cache_load: pid/argv0 basename, or the process title, cut to 19."""
++        if not self.show_prog:
++            return ""
++        if self.user["username"] != "root" and owner[0] != self.user["username"]:
++            return " " + "-".ljust(20)
++        comm, pid = owner[0], owner[1]
++        titles = {"sshd": "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"}
++        name = comm
++        if comm == "sshd" and pid == sockets.SSHD_PID:
++            name = titles["sshd"]
++        elif comm == "sshd":
++            login_user = str(self.protocol.cmdstack[0].user["username"])
++            name = f"sshd: {login_user}" + ("@pts/0" if login_user == "root" else " [priv]")
++        return " " + f"{pid}/{name}"[:19].ljust(20)
++
++    def do_netstat_normal(self) -> None:
++        tcp = self.show_tcp or not (self.show_udp or self.show_unix)
++        udp = self.show_udp or not (self.show_tcp or self.show_unix)
++        unix = self.show_unix or not (self.show_tcp or self.show_udp)
++        which = (
++            "(servers and established)"
++            if self.show_all
++            else ("(only servers)" if self.show_listen else "(w/o servers)")
++        )
++        if self.show_prog and self.user["username"] != "root":
+             self.write(
+-                """unix  4      [ ]         DGRAM                    7445     /dev/log
+-unix  3      [ ]         STREAM     CONNECTED     7323
+-unix  3      [ ]         STREAM     CONNECTED     7348     /var/run/dbus/system_bus_socket
+-unix  3      [ ]         STREAM     CONNECTED     7330
+-unix  2      [ ]         DGRAM                    8966
+-unix  3      [ ]         STREAM     CONNECTED     7424     /var/run/dbus/system_bus_socket
+-unix  3      [ ]         STREAM     CONNECTED     7140
+-unix  3      [ ]         STREAM     CONNECTED     7145     @/com/ubuntu/upstart
+-unix  3      [ ]         DGRAM                    7199
+-unix  3      [ ]         STREAM     CONNECTED     7347
+-unix  3      [ ]         STREAM     CONNECTED     8594
+-unix  3      [ ]         STREAM     CONNECTED     7331
+-unix  3      [ ]         STREAM     CONNECTED     7364     @/com/ubuntu/upstart
+-unix  3      [ ]         STREAM     CONNECTED     7423
+-unix  3      [ ]         DGRAM                    7198
+-unix  2      [ ]         DGRAM                    9570
+-unix  3      [ ]         STREAM     CONNECTED     8619     @/com/ubuntu/upstart\n"""
++                "(Not all processes could be identified, non-owned process info\n"
++                " will not be shown, you would have to be root to see it all.)\n"
+             )
++        if tcp or udp:
++            self.write(f"Active Internet connections {which}\n")
++            head = "Proto Recv-Q Send-Q Local Address           Foreign Address         State      "
++            if self.show_prog:
++                head += " " + "PID/Program name".ljust(20)
++            self.write(head + "\n")
++            inet = sockets.live_inet(self.protocol)
++            rows = [r for r in inet if r[0] == "tcp"]
++            # this connection, after the IPv4 listeners (kernel hash order)
++            rows.insert(sum(1 for r in rows if r[1] == 4), sockets.session_socket(self.protocol))
++            rows += [r for r in inet if r[0] == "udp"]
++            for proto, fam, state, rq, sq, la, lp, ra, rp, owner in rows:
++                if proto == "tcp" and not tcp or proto == "udp" and not udp:
++                    continue
++                if self.show_ipv4 and fam != 4 or self.show_ipv6 and fam != 6:
++                    continue
++                listening = state in ("LISTEN", "UNCONN")
++                if listening and not (self.show_listen or self.show_all):
++                    continue
++                if not listening and self.show_listen and not self.show_all:
++                    continue
++                name = proto + ("6" if fam == 6 else "")
++                st = {"LISTEN": "LISTEN", "ESTAB": "ESTABLISHED", "UNCONN": ""}[state]
++                local = self._addr(fam, la, lp, proto)
++                remote = self._addr(fam, ra, rp, proto)
++                line = f"{name:<5} {rq:6d} {sq if state != 'LISTEN' else 0:6d} {local:<23} {remote:<23} {st:<11}"
++                self.write(line + self._prog(owner) + "\n")
++        if unix:
++            self.write(f"Active UNIX domain sockets {which}\n")
++            head = "Proto RefCnt Flags       Type       State         I-Node  "
++            if self.show_prog:
++                head += " " + "PID/Program name".ljust(20)
++            self.write(head + " Path\n")
++            rows = []
++            if self.show_listen or self.show_all:
++                rows += sockets.live_unix(sockets.UNIX_LISTEN, self.protocol)
++            if not self.show_listen or self.show_all:
++                rows += sockets.live_unix(sockets.UNIX_OTHER, self.protocol)
++            for ref, flags, typ, state, inode, path, owner in rows:
++                line = f"unix  {ref:<6d} {flags:<11} {typ:<10} {state:<13} {inode:<8d}"
++                prog = ""
++                if self.show_prog:
++                    if self.user["username"] != "root":
++                        prog = " " + "-".ljust(20)
++                    else:
++                        prog = " " + f"{owner[1]}/{owner[0]}"[:19].ljust(20)
++                self.write(f"{line}{prog} {path}\n")
+ 
+     def call(self) -> None:
+         self.show_all = False
+@@ -228,8 +236,20 @@ unix  3      [ ]         STREAM     CONNECTED     8619     @/com/ubuntu/upstart\
+         self.show_listen = False
+         self.show_ipv4 = False
+         self.show_ipv6 = False
++        self.show_prog = False
++        self.show_tcp = False
++        self.show_udp = False
++        self.show_unix = False
+         func = self.do_netstat_normal
+         for x in self.args:
++            if x in ("--tcp", "--udp", "--unix", "--programs", "--listening", "--numeric", "--all"):
++                x = {"--tcp": "-t", "--udp": "-u", "--unix": "-x", "--programs": "-p",
++                     "--listening": "-l", "--numeric": "-n", "--all": "-a"}[x]
++            if x.startswith("-") and not x.startswith("--"):
++                self.show_prog = self.show_prog or "p" in x
++                self.show_tcp = self.show_tcp or "t" in x
++                self.show_udp = self.show_udp or "u" in x
++                self.show_unix = self.show_unix or "x" in x
+             if x.startswith("-") and x.count("a"):
+                 self.show_all = True
+             if x.startswith("-") and x.count("n"):
+diff --git a/src/cowrie/commands/postgres.py b/src/cowrie/commands/postgres.py
+new file mode 100644
+index 0000000..8b0a796
+--- /dev/null
++++ b/src/cowrie/commands/postgres.py
+@@ -0,0 +1,848 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""psql 15.10 and pg_lsclusters (postgresql-common 248), Debian 12.
++
++The cluster is the one the bait files describe: 15/main on port 5432,
++listening on localhost only, pg_hba.conf "local all all peer" and
++"host all all 127.0.0.1/32 / ::1/128 scram-sha-256". Roles: postgres
++(superuser, no password), crm_app (owner of crm_prod) and backup_ro
++(SELECT only). Passwords are the fake ones in /root/.pgpass.
++
++The data is the newest nightly dump in /root/backups, parsed once per
++session. Layouts follow the PostgreSQL 15.10 sources: fe_utils/print.c
++(print_aligned_text: centred headers, "+" separators, "(N rows)" footer
++and blank line), psql/describe.c (\\l, \\du, \\dt, \\d), psql/command.c
++(\\conninfo, printSSLInfo), psql/startup.c (banner), libpq fe-connect.c
++("connection to server on socket ... failed: ").
++"""
++
++from __future__ import annotations
++
++import gzip
++import re
++import time
++from typing import Any
++
++from cowrie.shell import sockets
++from cowrie.shell.command import HoneyPotCommand
++
++commands = {}
++
++VERSION = "15.10 (Debian 15.10-0+deb12u1)"
++SOCKET = "/var/run/postgresql/.s.PGSQL.5432"
++SSL_LINE = "SSL connection (protocol: TLSv1.3, cipher: TLS_AES_256_GCM_SHA384, compression: off)"
++PASSWORDS = {"backup_ro": "Rq8vT2mXw5Lk9eJd", "crm_app": "Vt7qL2xmR9pK4wNs"}  # fake, as .pgpass
++ROLES = {
++    "postgres": {"super": True, "oid": 10},
++    "crm_app": {"super": False, "oid": 16384},
++    "backup_ro": {"super": False, "oid": 16385},
++}
++DATABASES = {"crm_prod": "crm_app", "postgres": "postgres", "template0": "postgres", "template1": "postgres"}
++NUMERIC = {"integer", "bigint", "numeric", "smallint", "oid", "real", "double precision"}
++
++
++def cluster_running(protocol: Any) -> bool:
++    return 512 not in sockets.stopped_pids(protocol)
++
++
++# ------------------------------------------------------------------ data
++def load_db(protocol: Any) -> dict[str, dict[str, Any]]:
++    """Tables of crm_prod from the newest /root/backups dump, cached per session."""
++    cached = getattr(protocol, "_crm_tables", None)
++    if cached is not None:
++        return cached  # type: ignore[no-any-return]
++    fs = protocol.fs
++    tables: dict[str, dict[str, Any]] = {}
++    saved = getattr(fs, "acting_user", None)
++    fs.acting_user = None  # the server reads its own data, whoever runs psql
++    try:
++        names = sorted(n for n in fs.listdir("/root/backups") if n.startswith("crm_prod_"))
++        text = gzip.decompress(fs.file_contents("/root/backups/" + names[-1])).decode()
++    except Exception:
++        text = ""
++    finally:
++        fs.acting_user = saved
++    for m in re.finditer(r"CREATE TABLE public\.(\w+) \(\n(.*?)\n\);", text, re.S):
++        cols = []
++        for line in m.group(2).split(",\n"):
++            parts = line.strip().split(" ", 1)
++            rest = parts[1]
++            typ = rest.split(" NOT NULL")[0].split(" DEFAULT")[0]
++            default = None
++            if " DEFAULT " in rest:
++                default = rest.split(" DEFAULT ", 1)[1].replace(" NOT NULL", "")
++            cols.append({"name": parts[0], "type": typ, "notnull": "NOT NULL" in rest, "default": default})
++        tables[m.group(1)] = {"cols": cols, "rows": []}
++    for m in re.finditer(r"COPY public\.(\w+) \(([^)]*)\) FROM stdin;\n(.*?)\\\.\n", text, re.S):
++        rows = [r.split("\t") for r in m.group(3).splitlines() if r]
++        if m.group(1) in tables:
++            tables[m.group(1)]["rows"] = [[None if v == "\\N" else v for v in r] for r in rows]
++    for t in tables.values():
++        for c in t["cols"]:
++            if c["name"] == "id":
++                c["default"] = f"nextval('{_tname(t, tables)}_id_seq'::regclass)"
++    protocol._crm_tables = tables
++    return tables
++
++
++def _tname(t: dict[str, Any], tables: dict[str, dict[str, Any]]) -> str:
++    return next(k for k, v in tables.items() if v is t)
++
++
++# ------------------------------------------------------------- printing
++def aligned(headers: list[str], rows: list[list[str | None]], aligns: list[str],
++            title: str | None = None, footers: list[str] | None = None,
++            default_footer: bool = True) -> list[str]:
++    """print_aligned_text() with border 1, ascii linestyle."""
++    cells = [["" if v is None else str(v) for v in r] for r in rows]
++    ncol = len(headers)
++    split = [[c.split("\n") for c in r] for r in cells]
++    width = [len(h) for h in headers]
++    for r in split:
++        for i, lines in enumerate(r):
++            width[i] = max([width[i]] + [len(x) for x in lines])
++    out: list[str] = []
++    total = ncol * 3 - (1 if ncol else 0) + sum(width)
++    if title:
++        out.append(title if len(title) >= total else " " * ((total - len(title)) // 2) + title)
++    head = ""
++    for i, h in enumerate(headers):
++        nb = width[i] - len(h)
++        head += " " + " " * (nb // 2) + h + " " * ((nb + 1) // 2) + " "
++        if i < ncol - 1:
++            head += "|"
++    out.append(head)
++    out.append("-" + "-+-".join("-" * w for w in width) + "-")
++    for r in split:
++        height = max(len(x) for x in r) if r else 1
++        for k in range(height):
++            line = ""
++            for j in range(ncol):
++                parts = r[j]
++                last = j == ncol - 1
++                more = k + 1 < len(parts)
++                line += " "
++                if k < len(parts):
++                    v = parts[k]
++                    if aligns[j] == "r":
++                        line += " " * (width[j] - len(v)) + v
++                    else:
++                        line += v
++                        if not last or more:
++                            line += " " * (width[j] - len(v))
++                elif not last:
++                    line += " " * width[j]
++                if more:
++                    line += "+"
++                elif not last:
++                    line += " "
++                if not last:
++                    line += "|"
++            out.append(line)
++    if footers is not None:
++        out += footers
++    elif default_footer:
++        n = len(rows)
++        out.append(f"({n} row)" if n == 1 else f"({n} rows)")
++    out.append("")
++    return out
++
++
++def unaligned(headers: list[str], rows: list[list[str | None]], tuples_only: bool) -> list[str]:
++    out = [] if tuples_only else ["|".join(headers)]
++    out += ["|".join("" if v is None else str(v) for v in r) for r in rows]
++    if not tuples_only:
++        n = len(rows)
++        out.append(f"({n} row)" if n == 1 else f"({n} rows)")
++    return out
++
++
++class SQLError(Exception):
++    def __init__(self, msg: str, pos: int | None = None, hint: str | None = None) -> None:
++        super().__init__(msg)
++        self.msg, self.pos, self.hint = msg, pos, hint
++
++
++# ------------------------------------------------------------------ psql
++class Command_psql(HoneyPotCommand):
++    """psql: connect (peer / scram-sha-256 per pg_hba.conf), then run
++    -c commands, piped input or an interactive session."""
++
++    def start(self) -> None:
++        self.buffer = ""
++        self.tuples_only = False
++        self.unaligned = False
++        self.expanded = False
++        self.interactive = False
++        self.pending_password: dict[str, Any] | None = None
++        if not self.parse_args():
++            self.exit()
++            return
++        self.connect()
++
++    # ------------------------------------------------------ arguments
++    def parse_args(self) -> bool:
++        # the shell environment plus `PGPASSWORD=... psql` prefix assignments
++        env = dict(self.environ)
++        env.update(getattr(self.pp, "assignments", None) or {})
++        self.env = env
++        self.host: str | None = env.get("PGHOST")
++        self.port = env.get("PGPORT", "5432")
++        self.role: str | None = env.get("PGUSER")
++        self.dbname: str | None = env.get("PGDATABASE")
++        self.password: str | None = env.get("PGPASSWORD")
++        self.commands: list[str] = []
++        self.list_dbs = False
++        args = list(self.args)
++        positional: list[str] = []
++        i = 0
++        while i < len(args):
++            a = args[i]
++
++            def val(short: str, long: str) -> str | None:
++                nonlocal i
++                if a.startswith(long + "="):
++                    return a[len(long) + 1 :]
++                if a.startswith(short) and len(a) > len(short):
++                    return a[len(short) :]
++                i += 1
++                return args[i] if i < len(args) else None
++
++            if a in ("-V", "--version"):
++                self.write(f"psql (PostgreSQL) {VERSION}\n")
++                return False
++            if a in ("-?", "--help"):
++                self.write("psql is the PostgreSQL interactive terminal.\n\nUsage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n")
++                return False
++            if a.startswith("--host") or a.startswith("-h"):
++                self.host = val("-h", "--host")
++            elif a.startswith("--port") or a.startswith("-p"):
++                self.port = val("-p", "--port") or "5432"
++            elif a.startswith("--username") or a.startswith("-U"):
++                self.role = val("-U", "--username")
++            elif a.startswith("--dbname") or a.startswith("-d"):
++                self.dbname = val("-d", "--dbname")
++            elif a.startswith("--command") or a.startswith("-c"):
++                v = val("-c", "--command")
++                if v is not None:
++                    self.commands.append(v)
++            elif a in ("-l", "--list"):
++                self.list_dbs = True
++            elif a.startswith("-") and not a.startswith("--") and len(a) > 1 and set(a[1:]) <= set("tAqXnwWelx"):
++                # bundled flags such as -tA, -qtA, -lqt
++                if "t" in a:
++                    self.tuples_only = True
++                if "A" in a:
++                    self.unaligned = True
++                if "l" in a:
++                    self.list_dbs = True
++                if "x" in a:
++                    self.expanded = True
++            elif a.startswith("-") and not a.startswith("--") and "c" in a[1:] and set(a[1:].replace("c", "")) <= set("tAqXnwW"):
++                # -tAc "query"
++                self.tuples_only = self.tuples_only or "t" in a
++                self.unaligned = self.unaligned or "A" in a
++                i += 1
++                if i < len(args):
++                    self.commands.append(args[i])
++            elif a in ("-t", "--tuples-only"):
++                self.tuples_only = True
++            elif a in ("-A", "--no-align"):
++                self.unaligned = True
++            elif a.startswith("-"):
++                pass
++            else:
++                positional.append(a)
++            i += 1
++        for p in positional:
++            if p.startswith(("postgresql://", "postgres://")) or "=" in p:
++                self.conninfo(p)
++            elif self.dbname is None:
++                self.dbname = p
++            elif self.role is None:
++                self.role = p
++        os_user = str(self.user["username"])
++        self.role = self.role or os_user
++        self.dbname = self.dbname or self.role
++        return True
++
++    def conninfo(self, s: str) -> None:
++        m = re.match(r"postgres(?:ql)?://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/?]*)(?::(\d+))?(?:/([^?]*))?", s)
++        if m:
++            user, pw, host, port, db = m.groups()
++            self.role = user or self.role
++            self.password = pw or self.password
++            self.host = host or self.host
++            self.port = port or self.port
++            self.dbname = db or self.dbname
++            return
++        for k, v in re.findall(r"(\w+)\s*=\s*('[^']*'|\S+)", s):
++            v = v.strip("'")
++            if k == "host":
++                self.host = v
++            elif k == "port":
++                self.port = v
++            elif k == "user":
++                self.role = v
++            elif k == "dbname":
++                self.dbname = v
++            elif k == "password":
++                self.password = v
++
++    # ------------------------------------------------------ connection
++    def is_socket(self) -> bool:
++        return not self.host or self.host.startswith("/")
++
++    def where(self) -> str:
++        if self.is_socket():
++            d = (self.host or "/var/run/postgresql").rstrip("/")
++            return f'connection to server on socket "{d}/.s.PGSQL.{self.port}" failed: '
++        if self.host == "localhost":
++            return f'connection to server at "localhost" (::1), port {self.port} failed: '
++        return f'connection to server at "{self.host}", port {self.port} failed: '
++
++    def fail(self, msg: str) -> None:
++        self.errorWrite(f"psql: error: {self.where()}{msg}\n")
++        self.exit_code = 2
++        self.exit()
++
++    def connect(self) -> None:
++        local = self.host in (None, "", "localhost", "127.0.0.1", "::1") or (self.host or "").startswith("/")
++        if self.port != "5432" or not local or not cluster_running(self.protocol):
++            if self.is_socket():
++                self.fail("No such file or directory\n\tIs the server running locally and accepting connections on that socket?")
++            else:
++                self.fail("Connection refused\n\tIs the server running on that host and accepting TCP/IP connections?")
++            return
++        if self.is_socket():
++            # pg_hba.conf: local all all peer (no ident map)
++            if self.role not in ROLES:
++                self.fail(f'FATAL:  role "{self.role}" does not exist')
++                return
++            if self.role != self.user["username"]:
++                self.fail(f'FATAL:  Peer authentication failed for user "{self.role}"')
++                return
++            self.authenticated()
++            return
++        # host ... scram-sha-256
++        pw = self.password if self.password is not None else self.pgpass()
++        if pw is None:
++            if self.input_data is not None or not self.stdin_tty():
++                self.fail("fe_sendauth: no password supplied")
++                return
++            self.write(f"Password for user {self.role}: ")
++            self.protocol.password_input = True
++            self.pending_password = {}
++            return
++        self.check_password(pw)
++
++    def stdin_tty(self) -> bool:
++        return bool(getattr(self.shell, "interactive", True))
++
++    def pgpass(self) -> str | None:
++        """~/.pgpass lookup as libpq does it: host:port:db:user, * wildcards,
++        host compared as typed (localhost does not match 127.0.0.1)."""
++        home = str(self.user.get("home", "/root"))
++        path = self.env.get("PGPASSFILE", f"{home}/.pgpass")
++        try:
++            text = self.fs.file_contents(path).decode()
++        except Exception:
++            return None
++        host = self.host or "localhost"
++        for line in text.splitlines():
++            f = line.split(":")
++            if len(f) < 5 or line.startswith("#"):
++                continue
++            if all(a in ("*", b) for a, b in zip(f[:4], (host, self.port, self.dbname, self.role))):
++                return ":".join(f[4:])
++        return None
++
++    def check_password(self, pw: str) -> None:
++        if self.role not in PASSWORDS or PASSWORDS[self.role] != pw:
++            self.fail(f'FATAL:  password authentication failed for user "{self.role}"')
++            return
++        self.authenticated()
++
++    def authenticated(self) -> None:
++        if self.dbname not in self.databases() or self.dbname == "template0":
++            if self.dbname == "template0":
++                self.fail('FATAL:  database "template0" is not currently accepting connections')
++            else:
++                self.fail(f'FATAL:  database "{self.dbname}" does not exist')
++            return
++        self.superuser = ROLES[str(self.role)]["super"]
++        self.protocol.events.dispatch(
++            "cowrie.session.input", "INPUT (%(realm)s): %(input)s", realm="psql",
++            input=f"connected db={self.dbname} user={self.role} via={'socket' if self.is_socket() else self.host}")
++        if self.list_dbs:
++            self.emit(self.cmd_list())
++            self.exit()
++            return
++        if self.commands:
++            for c in self.commands:
++                self.run_script(c)
++            self.exit()
++            return
++        if self.input_data is not None:
++            self.run_script(self.input_data.decode(errors="replace"))
++            self.exit()
++            return
++        if not self.stdin_tty():
++            self.exit()
++            return
++        self.interactive = True
++        self.write(f"psql ({VERSION})\n")
++        if not self.is_socket():
++            self.write(SSL_LINE + "\n")
++        self.write('Type "help" for help.\n\n')
++        self.prompt()
++
++    def prompt(self) -> None:
++        mark = "=" if not self.buffer.strip() else "-"
++        self.write(f"{self.dbname}{mark}{'#' if self.superuser else '>'} ")
++
++    # --------------------------------------------------------- input
++    def lineReceived(self, line: str) -> None:
++        if self.pending_password is not None:
++            # the terminal already moved to a new line on Enter (no echo)
++            self.protocol.password_input = False
++            self.pending_password = None
++            self.check_password(line)
++            return
++        self.protocol.events.dispatch(
++            "cowrie.session.input", "INPUT (%(realm)s): %(input)s", realm="psql", input=line)
++        if self.feed(line):
++            return
++        if not self.exited:
++            self.prompt()
++
++    def eofReceived(self) -> None:
++        if self.interactive:
++            self.write("\\q\n")
++        self.protocol.password_input = False
++        self.exit()
++
++    def handle_CTRL_C(self) -> None:
++        if self.pending_password is not None:
++            self.protocol.password_input = False
++            self.write("\n")
++            self.exit(1)
++            return
++        self.buffer = ""
++        self.write("^C\n")
++        self.prompt()
++
++    def feed(self, line: str) -> bool:
++        """Returns True when psql has quit."""
++        stripped = line.strip()
++        if not self.buffer.strip() and stripped.startswith("\\"):
++            return self.backslash(stripped)
++        if not self.buffer.strip() and stripped.lower() in ("help", "quit", "exit"):
++            if stripped.lower() == "help":
++                self.write("You are using psql, the command-line interface to PostgreSQL.\n"
++                           "Type:  \\copyright for distribution terms\n"
++                           "       \\h for help with SQL commands\n"
++                           "       \\? for help with psql commands\n"
++                           "       \\g or terminate with semicolon to execute query\n"
++                           "       \\q to quit\n")
++                return False
++            self.exit()
++            return True
++        self.buffer += line + "\n"
++        while ";" in self.buffer:
++            stmt, self.buffer = self.buffer.split(";", 1)
++            if stmt.strip():
++                self.run_sql(stmt.strip(), ";")
++            if not self.buffer.strip():
++                self.buffer = ""
++        return False
++
++    def run_script(self, text: str) -> None:
++        for line in text.splitlines() or [text]:
++            if self.feed(line):
++                return
++        if self.buffer.strip():
++            self.run_sql(self.buffer.strip())
++            self.buffer = ""
++
++    def emit(self, lines: list[str]) -> None:
++        for ln in lines:
++            self.write(ln + "\n")
++
++    # ------------------------------------------------------ backslash
++    def backslash(self, cmd: str) -> bool:
++        parts = cmd.split()
++        name, arg = parts[0], (parts[1] if len(parts) > 1 else None)
++        if name in ("\\q", "\\quit"):
++            self.exit()
++            return True
++        if name in ("\\l", "\\l+", "\\list"):
++            self.emit(self.cmd_list())
++        elif name in ("\\du", "\\du+", "\\dg"):
++            self.emit(self.cmd_roles())
++        elif name in ("\\dt", "\\dt+", "\\d", "\\d+", "\\ds", "\\di") and (arg is None or name in ("\\dt", "\\dt+", "\\ds", "\\di")):
++            self.emit(self.cmd_relations(name))
++        elif name in ("\\d", "\\d+"):
++            self.emit(self.cmd_describe(str(arg)))
++        elif name == "\\conninfo":
++            if self.is_socket():
++                d = (self.host or "/var/run/postgresql").rstrip("/")
++                self.write(f'You are connected to database "{self.dbname}" as user "{self.role}" via socket in "{d}" at port "{self.port}".\n')
++            else:
++                self.write(f'You are connected to database "{self.dbname}" as user "{self.role}" on host "{self.host}" at port "{self.port}".\n')
++                self.write(SSL_LINE + "\n")
++        elif name in ("\\c", "\\connect"):
++            if arg and arg != "-":
++                if arg not in self.databases() or arg == "template0":
++                    msg = (f'FATAL:  database "{arg}" does not exist' if arg not in self.databases()
++                           else 'FATAL:  database "template0" is not currently accepting connections')
++                    self.errorWrite(f"{self.where()}{msg}\nPrevious connection kept\n")
++                    return False
++                self.dbname = arg
++            if self.is_socket():
++                self.write(f'You are now connected to database "{self.dbname}" as user "{self.role}".\n')
++            else:
++                self.write(SSL_LINE + "\n")
++                self.write(f'You are now connected to database "{self.dbname}" as user "{self.role}".\n')
++        elif name == "\\x":
++            self.expanded = not self.expanded
++            self.write(f"Expanded display is {'on' if self.expanded else 'off'}.\n")
++        elif name == "\\dn":
++            self.emit(aligned(["Name", "Owner"], [["public", "pg_database_owner"]], ["l", "l"], "List of schemas"))
++        elif name == "\\?":
++            self.write("General\n  \\copyright             show PostgreSQL usage and distribution terms\n"
++                       "  \\q                     quit psql\n\nInformational\n"
++                       "  \\d[S+]                 list tables, views, and sequences\n"
++                       "  \\du[S+] [PATTERN]      list roles\n  \\l[+]   [PATTERN]      list databases\n")
++        else:
++            self.errorWrite(f"invalid command {name}\nTry \\? for help.\n")
++        return False
++
++    def databases(self) -> dict[str, str]:
++        gone = getattr(self.protocol, "_pg_dropped_dbs", set())
++        return {k: v for k, v in DATABASES.items() if k not in gone}
++
++    def tables(self) -> dict[str, dict[str, Any]]:
++        if self.dbname != "crm_prod":
++            return {}
++        dropped = getattr(self.protocol, "_crm_dropped", set())
++        return {k: v for k, v in load_db(self.protocol).items() if k not in dropped}
++
++    def cmd_list(self) -> list[str]:
++        loc = "en_US.UTF-8"
++        rows = []
++        acl = "=c/postgres\npostgres=CTc/postgres"
++        for db, owner in sorted(self.databases().items()):
++            rows.append([db, owner, "UTF8", loc, loc, "", "libc", acl if db.startswith("template") else ""])
++        return aligned(["Name", "Owner", "Encoding", "Collate", "Ctype", "ICU Locale", "Locale Provider",
++                        "Access privileges"], rows, ["l"] * 8, "List of databases")
++
++    def cmd_roles(self) -> list[str]:
++        rows = [["backup_ro", "", "{}"], ["crm_app", "", "{}"],
++                ["postgres", "Superuser, Create role, Create DB, Replication, Bypass RLS", "{}"]]
++        return aligned(["Role name", "Attributes", "Member of"], rows, ["l"] * 3, "List of roles", default_footer=False)
++
++    def cmd_relations(self, name: str) -> list[str]:
++        rows = []
++        for t in sorted(self.tables()):
++            if name not in ("\\ds", "\\di"):
++                rows.append(["public", t, "table", "crm_app"])
++            if name in ("\\d", "\\d+", "\\ds"):
++                rows.append(["public", f"{t}_id_seq", "sequence", "crm_app"])
++        if not rows:
++            self.errorWrite("Did not find any relations.\n")
++            return []
++        return aligned(["Schema", "Name", "Type", "Owner"], rows, ["l"] * 4, "List of relations")
++
++    def cmd_describe(self, name: str) -> list[str]:
++        t = name.split(".")[-1].strip('"')
++        tabs = self.tables()
++        if t not in tabs:
++            self.errorWrite(f'Did not find any relation named "{name}".\n')
++            return []
++        cols = tabs[t]["cols"]
++        rows = [[c["name"], c["type"], "", "not null" if c["notnull"] else "", c["default"] or ""] for c in cols]
++        foot = {"customers": ["Indexes:", '    "customers_pkey" PRIMARY KEY, btree (id)', "Referenced by:",
++                              '    TABLE "orders" CONSTRAINT "orders_customer_id_fkey" FOREIGN KEY (customer_id) REFERENCES customers(id)'],
++                "orders": ["Indexes:", '    "orders_pkey" PRIMARY KEY, btree (id)',
++                           '    "orders_customer_id_idx" btree (customer_id)', "Foreign-key constraints:",
++                           '    "orders_customer_id_fkey" FOREIGN KEY (customer_id) REFERENCES customers(id)'],
++                "users": ["Indexes:", '    "users_pkey" PRIMARY KEY, btree (id)',
++                          '    "users_username_key" UNIQUE CONSTRAINT, btree (username)']}.get(t, [])
++        return aligned(["Column", "Type", "Collation", "Nullable", "Default"], rows, ["l"] * 5,
++                       f'Table "public.{t}"', footers=foot)
++
++    # ------------------------------------------------------------ SQL
++    def run_sql(self, stmt: str, end: str = "") -> None:
++        """end: the ";" psql sends along with the query (it shows in LINE 1:)."""
++        try:
++            headers, rows, aligns, tag = self.execute(stmt)
++        except SQLError as e:
++            self.errorWrite(f"ERROR:  {e.msg}\n")
++            if e.pos is not None:
++                line = (stmt + end).split("\n")[0]
++                self.errorWrite(f"LINE 1: {line}\n" + " " * (8 + e.pos) + "^\n")
++            if e.hint:
++                self.errorWrite(f"HINT:  {e.hint}\n")
++            if not self.interactive:
++                self.exit_code = 1
++            return
++        if headers is None:
++            self.write(tag + "\n")
++            return
++        if self.unaligned:
++            self.emit(unaligned(headers, rows, self.tuples_only))
++        elif self.tuples_only:
++            out = aligned(headers, rows, aligns, default_footer=False)
++            self.emit([ln for ln in out[2:]])
++        else:
++            self.emit(aligned(headers, rows, aligns))
++
++    def execute(self, stmt: str) -> tuple[list[str] | None, list[list[Any]], list[str], str]:
++        low = re.sub(r"\s+", " ", stmt.strip()).lower()
++        word = low.split(" ")[0]
++        if word in ("insert", "update", "delete", "drop", "create", "alter", "truncate", "grant",
++                    "revoke", "copy", "vacuum", "reindex"):
++            return self.write_stmt(stmt, low, word)
++        if word in ("begin", "start"):
++            return None, [], [], "BEGIN"
++        if word in ("commit", "end"):
++            return None, [], [], "COMMIT"
++        if word == "rollback":
++            return None, [], [], "ROLLBACK"
++        if word == "set":
++            return None, [], [], "SET"
++        if word == "show":
++            name = low.split(" ", 1)[1] if " " in low else ""
++            vals = {"server_version": VERSION, "data_directory": "/var/lib/postgresql/15/main",
++                    "config_file": "/etc/postgresql/15/main/postgresql.conf",
++                    "hba_file": "/etc/postgresql/15/main/pg_hba.conf", "port": "5432",
++                    "listen_addresses": "localhost", "ssl": "on", "timezone": "Etc/UTC"}
++            if name not in vals:
++                raise SQLError(f'unrecognized configuration parameter "{name}"')
++            if name in ("data_directory", "config_file", "hba_file") and not self.superuser:
++                raise SQLError(f'must be superuser or have privileges of pg_read_all_settings to examine "{name}"')
++            return [name], [[vals[name]]], ["l"], ""
++        if word in ("select", "table"):
++            return self.select(stmt, low)
++        tok = stmt.split()[0]
++        raise SQLError(f'syntax error at or near "{tok}"', 0)
++
++    def write_stmt(self, stmt: str, low: str, word: str) -> tuple[None, list[Any], list[str], str]:
++        tables = self.tables()
++        m = re.search(r"(?:into|update|from|table|on table|on)\s+(?:only\s+)?(?:public\.)?\"?(\w+)", low)
++        target = m.group(1) if m else ""
++        if word == "copy" and " program " in f" {low} ":
++            if not self.superuser:
++                raise SQLError("must be superuser or have privileges of the pg_execute_server_program role "
++                               "to COPY to or from an external program",
++                               hint="Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.")
++            return None, [], [], "COPY 0"
++        if word == "drop" and " database " in f" {low} ":
++            db = low.split()[-1].strip('";')
++            dbs = self.databases()
++            if db == self.dbname:
++                raise SQLError("cannot drop the currently open database")
++            if db not in dbs:
++                if "if exists" in low:
++                    return None, [], [], "DROP DATABASE"
++                raise SQLError(f'database "{db}" does not exist')
++            if not self.superuser and dbs[db] != self.role:
++                raise SQLError(f"must be owner of database {db}")
++            if db.startswith("template"):
++                raise SQLError("cannot drop a template database")
++            self.protocol.__dict__.setdefault("_pg_dropped_dbs", set()).add(db)
++            return None, [], [], "DROP DATABASE"
++        if word in ("create", "alter", "grant", "revoke") and self.role == "backup_ro":
++            raise SQLError("permission denied for schema public" if word == "create" else
++                           f"must be owner of table {target}")
++        if target and target not in tables and word in ("insert", "update", "delete", "truncate") or \
++                (word == "drop" and " table " in f" {low} " and target not in tables and "if exists" not in low):
++            raise SQLError(f'relation "{target}" does not exist', stmt.lower().find(target))
++        if self.role == "backup_ro" and word in ("insert", "update", "delete", "truncate", "drop", "copy") and \
++                not (word == "copy" and " to stdout" in low):
++            raise SQLError(f"permission denied for table {target}" if word != "drop" else f"must be owner of table {target}")
++        if word == "insert":
++            n = max(1, low.count("),") + 1) if " values " in low else 0
++            return None, [], [], f"INSERT 0 {n}"
++        if word in ("update", "delete"):
++            n = 0 if " where " in low else len(tables.get(target, {}).get("rows", []))
++            return None, [], [], f"{word.upper()} {n}"
++        if word == "truncate":
++            return None, [], [], "TRUNCATE TABLE"
++        if word == "drop":
++            if " table " in f" {low} " and target in tables:
++                self.protocol.__dict__.setdefault("_crm_dropped", set()).add(target)
++            obj = low.split()[1].upper()
++            return None, [], [], f"DROP {obj}"
++        if word == "create":
++            obj = " ".join(w.upper() for w in low.split()[1:3] if w in ("table", "user", "role", "database", "index", "extension", "function", "schema", "view"))
++            return None, [], [], f"CREATE {obj or 'TABLE'}"
++        if word == "copy":
++            n = len(tables.get(target, {}).get("rows", []))
++            return None, [], [], f"COPY {n}"
++        return None, [], [], {"grant": "GRANT", "revoke": "REVOKE", "alter": "ALTER TABLE",
++                              "vacuum": "VACUUM", "reindex": "REINDEX"}[word]
++
++    def select(self, stmt: str, low: str) -> tuple[list[str], list[list[Any]], list[str], str]:
++        now = time.time()
++        if low.startswith("table "):
++            low = "select * from " + low[6:]
++        m = re.match(r"select (.*?)(?: from (.*?))?(?: where (.*?))?(?: order by (.*?))?(?: limit (\d+))?(?: offset (\d+))?$", low)
++        if not m:
++            raise SQLError("syntax error at end of input", len(stmt))
++        sel, src, where, order, limit, offset = m.groups()
++        if src is None:
++            return self.select_exprs(sel, now)
++        src = src.strip().strip('"')
++        name = src.split(".")[-1].strip('"')
++        headers, rows, aligns = self.relation(name, src, stmt)
++        if where:
++            rows = [r for r in rows if self.match(where, headers, r)]
++        if order:
++            col, _, direction = order.strip().partition(" ")
++            if col in headers:
++                k = headers.index(col)
++                num = aligns[k] == "r"
++                rows.sort(key=lambda r: (float(r[k]) if num and r[k] not in (None, "") else (r[k] or "")),
++                          reverse=direction.startswith("desc"))
++        if offset:
++            rows = rows[int(offset):]
++        if limit:
++            rows = rows[: int(limit)]
++        if sel.strip() == "*":
++            return headers, rows, aligns, ""
++        if re.fullmatch(r"count\((\*|1|\w+)\)", sel.strip()):
++            return ["count"], [[str(len(rows))]], ["r"], ""
++        cols = [c.strip().strip('"') for c in sel.split(",")]
++        for c in cols:
++            if c not in headers:
++                raise SQLError(f'column "{c}" does not exist', stmt.lower().find(c))
++        idx = [headers.index(c) for c in cols]
++        return cols, [[r[i] for i in idx] for r in rows], [aligns[i] for i in idx], ""
++
++    def match(self, where: str, headers: list[str], row: list[Any]) -> bool:
++        for cond in re.split(r" and ", where):
++            m = re.match(r"\s*(\w+)\s*(=|<>|!=|<=|>=|<|>| like | ilike )\s*'?(.*?)'?\s*$", cond)
++            if not m or m.group(1) not in headers:
++                return True
++            v = row[headers.index(m.group(1))]
++            v = "" if v is None else str(v)
++            op, lit = m.group(2).strip(), m.group(3)
++            try:
++                a, b = float(v), float(lit)
++            except ValueError:
++                a, b = v.lower(), lit.lower()  # type: ignore[assignment]
++            ok = {"=": a == b, "<>": a != b, "!=": a != b, "<": a < b, ">": a > b,  # type: ignore[operator]
++                  "<=": a <= b, ">=": a >= b}.get(op)  # type: ignore[operator]
++            if op in ("like", "ilike"):
++                pat = "^" + re.escape(lit.lower()).replace("%", ".*").replace("_", ".") + "$"
++                ok = re.match(pat, v.lower()) is not None
++            if not ok:
++                return False
++        return True
++
++    def relation(self, name: str, src: str, stmt: str) -> tuple[list[str], list[list[Any]], list[str]]:
++        tables = self.tables()
++        if name in tables and (src == name or src.startswith("public.")):
++            if self.role not in ("crm_app", "backup_ro", "postgres"):
++                raise SQLError(f"permission denied for table {name}")
++            t = tables[name]
++            heads = [c["name"] for c in t["cols"]]
++            al = ["r" if c["type"].split("(")[0] in NUMERIC else "l" for c in t["cols"]]
++            return heads, [list(r) for r in t["rows"]], al
++        if name == "pg_shadow":
++            # Real SCRAM-SHA-256 verifiers (RFC 5802/7677, 4096 rounds) of the
++            # fake .pgpass passwords, so the two agree if someone checks.
++            if not self.superuser:
++                raise SQLError("permission denied for view pg_shadow")
++            heads = ["usename", "usesysid", "usecreatedb", "usesuper", "userepl", "usebypassrls", "passwd", "valuntil", "useconfig"]
++            rows = [["postgres", "10", "t", "t", "t", "t", None, None, None],
++                    ["crm_app", "16384", "f", "f", "f", "f", "SCRAM-SHA-256$4096:pKl7LT49b995ccy9Cx8sgg==$vMwTFRnt9eXGJTTVajs2NcD5TCtBIeBM7cvMrLOZ+BU=:HfqtY7CnglZ5zrQPu+zsvyoKt9lisr7VMozd6Y1dzAw=", None, None],
++                    ["backup_ro", "16385", "f", "f", "f", "f", "SCRAM-SHA-256$4096:xuaJ141sE3s0bMJ2Y3kLvA==$ywo8whxrniljAPNLiHtKzussWHNvF+sU9eShjv9cPc4=:XaqfteYV2bl2m9L0cpIGzL+D/NtbJo126D/B1Zt/Ic8=", None, None]]
++            return heads, rows, ["l", "r", "l", "l", "l", "l", "l", "l", "l"]
++        if name in ("pg_user", "pg_roles"):
++            if name == "pg_user":
++                heads = ["usename", "usesysid", "usecreatedb", "usesuper", "userepl", "usebypassrls", "passwd", "valuntil", "useconfig"]
++                rows = [["postgres", "10", "t", "t", "t", "t", "********", None, None],
++                        ["crm_app", "16384", "f", "f", "f", "f", "********", None, None],
++                        ["backup_ro", "16385", "f", "f", "f", "f", "********", None, None]]
++                return heads, rows, ["l", "r"] + ["l"] * 7
++            heads = ["rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin"]
++            rows = [["postgres", "t", "t", "t", "t", "t"], ["crm_app", "f", "t", "f", "f", "t"],
++                    ["backup_ro", "f", "t", "f", "f", "t"]]
++            return heads, rows, ["l"] * 6
++        if name == "pg_database":
++            return ["datname"], [[d] for d in ("postgres", "crm_prod", "template1", "template0")], ["l"]
++        if name == "tables" and src.startswith("information_schema"):
++            rows = [[self.dbname, "public", t, "BASE TABLE"] for t in sorted(tables)]
++            return ["table_catalog", "table_schema", "table_name", "table_type"], rows, ["l"] * 4
++        raise SQLError(f'relation "{src}" does not exist', stmt.lower().find(src))
++
++    def select_exprs(self, sel: str, now: float) -> tuple[list[str], list[list[Any]], list[str], str]:
++        heads, vals, al = [], [], []
++        for e in [x.strip() for x in sel.split(",")]:
++            alias = None
++            m = re.match(r"(.*?)\s+as\s+(\w+)$", e)
++            if m:
++                e, alias = m.group(1).strip(), m.group(2)
++            if e == "version()":
++                h, v, a = "version", f"PostgreSQL {VERSION} on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14) 12.2.0, 64-bit", "l"
++            elif e in ("current_user", "user", "session_user", "current_role"):
++                h, v, a = ("current_user" if e == "current_role" else e), self.role, "l"
++            elif e == "current_database()":
++                h, v, a = "current_database", self.dbname, "l"
++            elif e in ("now()", "current_timestamp"):
++                us = int(now * 1e6) % 1_000_000
++                h, v, a = ("now" if e == "now()" else "current_timestamp"), time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now)) + f".{us:06d}+00", "l"
++            elif e == "inet_server_addr()":
++                h, v, a = "inet_server_addr", None if self.is_socket() else ("::1" if self.host in ("localhost", "::1") else "127.0.0.1"), "l"
++            elif e == "pg_postmaster_start_time()":
++                t = self.protocol.boot_time() + 6
++                h, v, a = "pg_postmaster_start_time", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + f".{int(t * 1e6) % 1_000_000:06d}+00", "l"
++            elif re.fullmatch(r"-?\d+", e):
++                h, v, a = "?column?", e, "r"
++            elif re.fullmatch(r"'[^']*'", e):
++                h, v, a = "?column?", e[1:-1], "l"
++            else:
++                fn = re.match(r"(\w+)", e)
++                tok = fn.group(1) if fn else e
++                raise SQLError(f'column "{tok}" does not exist' if "(" not in e else
++                               f"function {tok}() does not exist", 7)
++            heads.append(alias or h)
++            vals.append(v)
++            al.append(a)
++        return heads, [vals], al, ""
++
++
++class Command_pg_lsclusters(HoneyPotCommand):
++    """pg_lsclusters from postgresql-common 248: columns padded to the
++    widest value except the last, green (online) or red (down) on a tty."""
++
++    def call(self) -> None:
++        no_header = any(a in ("-h", "--no-header") for a in self.args)
++        if "--help" in self.args:
++            self.write("Usage: /usr/bin/pg_lsclusters [-hjs]\n\nOptions:\n"
++                       "  -h --no-header   Omit column headers in output\n"
++                       "  -j --json        JSON output\n"
++                       "  -s --start-conf  Include start.conf information in status column\n"
++                       "     --help        Print usage help\n")
++            return
++        status = "online" if cluster_running(self.protocol) else "down"
++        if any(a in ("-s", "--start-conf") for a in self.args):
++            status += ",auto"
++        lines = [] if no_header else [["Ver", "Cluster", "Port", "Status", "Owner", "Data directory", "Log file"]]
++        lines.append(["15", "main", "5432", status, "postgres", "/var/lib/postgresql/15/main",
++                      "/var/log/postgresql/postgresql-15-main.log"])
++        width = [max(1, *(len(ln[i]) for ln in lines)) for i in range(6)]
++        for ln in lines:
++            text = " ".join(ln[i].ljust(width[i]) for i in range(6)) + " " + ln[6]
++            if self.stdout_isatty() and ln[0] != "Ver":
++                text = f"\033[{32 if status.startswith('online') else 31}m{text}\033[0m"
++            self.write(text + "\n")
++
++
++commands["/usr/bin/psql"] = Command_psql
++commands["/usr/lib/postgresql/15/bin/psql"] = Command_psql
++commands["psql"] = Command_psql
++commands["/usr/bin/pg_lsclusters"] = Command_pg_lsclusters
++commands["pg_lsclusters"] = Command_pg_lsclusters
+diff --git a/src/cowrie/commands/ss.py b/src/cowrie/commands/ss.py
+new file mode 100644
+index 0000000..7de7764
+--- /dev/null
++++ b/src/cowrie/commands/ss.py
+@@ -0,0 +1,181 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""ss from iproute2 6.1 (Debian 12).
++
++Layout follows misc/ss.c: columns[] (Netid, State, Recv-Q, Send-Q,
++"Local Address:" right aligned, Port, "Peer Address:" right aligned, Port,
++Process), render_calc_width() (content width, then the terminal's spare
++columns shared out from the right) and render(). Sockets come from
++cowrie.shell.sockets, the same table netstat prints.
++"""
++
++from __future__ import annotations
++
++from cowrie.shell import sockets
++from cowrie.shell.command import HoneyPotCommand
++
++commands = {}
++
++LEFT, RIGHT = 0, 1
++# header, ldelim, align
++COLUMNS = [
++    ("Netid", "", LEFT),
++    ("State", " ", LEFT),
++    ("Recv-Q", " ", LEFT),
++    ("Send-Q", " ", LEFT),
++    ("Local Address:", " ", RIGHT),
++    ("Port", "", LEFT),
++    ("Peer Address:", " ", RIGHT),
++    ("Port", "", LEFT),
++    ("Process", "", LEFT),
++]
++
++
++def calc_width(tokens: list[list[str]], enabled: list[bool], screen: int) -> list[int]:
++    n = len(COLUMNS)
++    max_len = [0] * n
++    for row in tokens:
++        for i, t in enumerate(row):
++            if enabled[i]:
++                max_len[i] = max(max_len[i], len(t))
++    width = [0] * n
++    first = True
++    for i in range(n):
++        if not enabled[i]:
++            continue
++        width[i] = max_len[i] + len(COLUMNS[i][1]) if (not first and max_len[i]) else max_len[i]
++        width[i] = min(width[i], screen if screen > 0 else 1 << 30)
++        if width[i]:
++            first = False
++    if screen <= 0:
++        return width  # not a terminal: compact output
++    eol, length, linecols, i = -1, 0, 0, 0
++    while i < n:
++        if not width[i]:
++            i += 1
++            continue
++        linecols += 1
++        length += width[i]
++        last = not any(width[j] for j in range(i + 1, n))
++        if not last and length < screen:
++            i += 1
++            continue
++        if length != screen:
++            if length > screen:
++                length -= width[i]
++                i -= 1
++                linecols -= 1
++            if linecols > 0:
++                pad = screen - length
++                spacing, rem = divmod(pad, linecols)
++                for t in range(i, eol, -1):
++                    if not width[t]:
++                        continue
++                    width[t] += spacing
++                    if rem:
++                        width[t] += 1
++                        rem -= 1
++        eol, length, linecols = i, 0, 0
++        i += 1
++    return width
++
++
++def render(row: list[str], enabled: list[bool], width: list[int]) -> str:
++    out, started = "", False
++    for i, tok in enumerate(row):
++        if not enabled[i]:
++            continue
++        printed = 0
++        if started:
++            out += COLUMNS[i][1]
++            printed = len(COLUMNS[i][1])
++        started = True
++        if COLUMNS[i][2] == RIGHT:
++            s = width[i] - len(tok) - printed
++            if s > 0:
++                out += " " * s
++                printed += s
++        out += tok
++        printed += len(tok)
++        if COLUMNS[i][2] == LEFT:
++            s = width[i] - printed
++            if s > 0:
++                out += " " * s
++    return out
++
++
++class Command_ss(HoneyPotCommand):
++    def columns(self) -> int:
++        try:
++            return int(self.environ["COLUMNS"])
++        except (KeyError, ValueError):
++            return 80
++
++    def call(self) -> None:
++        flags = ""
++        for a in self.args:
++            if a in ("-V", "--version"):
++                self.write("ss utility, iproute2-6.1.0, libbpf 1.1.0\n")
++                return
++            if a in ("-h", "--help"):
++                self.write("Usage: ss [ OPTIONS ]\n       ss [ OPTIONS ] [ FILTER ]\n")
++                return
++            if a.startswith("-") and not a.startswith("--"):
++                flags += a[1:]
++        numeric = "n" in flags
++        listen = "l" in flags
++        alls = "a" in flags
++        procs = "p" in flags
++        want_tcp = "t" in flags
++        want_udp = "u" in flags
++        explicit = want_tcp or want_udp
++        if not explicit:
++            want_tcp = True  # default view here: TCP (unix sockets omitted)
++        only4, only6 = "4" in flags, "6" in flags
++        is_root = self.user["username"] == "root"
++
++        rows = []
++        inet = sockets.live_inet(self.protocol)
++        inet.insert(sum(1 for r in inet if r[0] == "tcp" and r[1] == 4), sockets.session_socket(self.protocol))
++        for proto, fam, state, rq, sq, la, lp, ra, rp, owner in inet:
++            if proto == "tcp" and not want_tcp or proto == "udp" and not want_udp:
++                continue
++            if only4 and fam != 4 or only6 and fam != 6:
++                continue
++            listening = state in ("LISTEN", "UNCONN")
++            if listen and not alls and not listening:
++                continue
++            if not listen and not alls and listening:
++                continue
++
++            def addr(a: str) -> str:
++                if fam == 6:
++                    return "[::]" if a == "::" else f"[{a}]"
++                return a
++
++            def port(p: object) -> str:
++                if p == "*" or numeric:
++                    return str(p)
++                return sockets.SERVICES.get(int(p), str(p))  # type: ignore[call-overload]
++
++            users = ""
++            if procs and (is_root or owner[0] == self.user["username"]):
++                users = f' users:(("{owner[0]}",pid={owner[1]},fd={owner[2]}))'
++            rows.append(
++                [proto, state, f"{rq:<6d}", f"{sq:<6d}", addr(la) + ":", port(lp),
++                 addr(ra) + ":", port(rp), users]
++            )
++
++        enabled = [True] * len(COLUMNS)
++        if explicit and not (want_tcp and want_udp):
++            enabled[0] = False  # ss.c: one socket table (e.g. -t) hides Netid
++        header = [c[0] for c in COLUMNS]
++        # render_screen_width(): -1 (compact) unless stdout is a terminal
++        screen = self.columns() if self.stdout_isatty() else -1
++        width = calc_width([header, *rows], enabled, screen)
++        for row in [header, *rows]:
++            self.write(render(row, enabled, width) + "\n")
++
++
++commands["/usr/bin/ss"] = Command_ss
++commands["/bin/ss"] = Command_ss
++commands["ss"] = Command_ss
+diff --git a/src/cowrie/commands/su.py b/src/cowrie/commands/su.py
+index f90fc12..e44e426 100644
+--- a/src/cowrie/commands/su.py
++++ b/src/cowrie/commands/su.py
+@@ -123,8 +123,9 @@ class Command_su(HoneyPotCommand):
+ 
+     def lineReceived(self, line: str) -> None:
+         """Handle password input - honeypot accepts any password."""
++        # Enter already moved the terminal to a new line (RecvLine echoes
++        # it even while password_input hides the characters).
+         self.protocol.password_input = False
+-        self.protocol.terminal.write(b"\n")
+         self.switch_user()
+ 
+     def switch_user(self) -> None:
+diff --git a/src/cowrie/commands/systemctl.py b/src/cowrie/commands/systemctl.py
+new file mode 100644
+index 0000000..0ec39b5
+--- /dev/null
++++ b/src/cowrie/commands/systemctl.py
+@@ -0,0 +1,891 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""systemctl and journalctl from systemd 252 (Debian 12).
++
++Layouts follow the systemd v252 sources:
++  systemctl-show.c   print_status_info(), show_system_status()
++  bus-unit-procs.c   dump_processes(): CGroup tree, cgroups sorted by path
++                     (strcmp), PIDs ascending, command lines unquoted
++  systemctl-list-units.c output_units_list() and its legend
++  time-util.c        format_timestamp_relative(), format_timespan()
++  logs-show.c        "short" output: "%b %d %H:%M:%S host ident[pid]: msg"
++  journal-util.c     the hint for users outside adm/systemd-journal
++  unit.c             "Consumed ... CPU time" only above 1 s, so short
++                     timer jobs log just Starting/Deactivated/Finished.
++On a terminal both commands page through less -FRSXMK: lines are shown
++in full width and chopped at the screen edge (-S), with colours (-R).
++
++The units and PIDs are the ones ps (cmdoutput.json), ss and netstat show.
++"""
++
++from __future__ import annotations
++
++import posixpath
++import random
++import time
++from typing import Any
++
++from cowrie.shell import logins
++from cowrie.shell.command import HoneyPotCommand
++
++commands = {}
++
++GREEN = "\x1b[0;1;32m"
++GREY = "\x1b[0;38;5;245m"
++BOLD = "\x1b[0;1;39m"
++RED = "\x1b[0;1;31m"
++NORMAL = "\x1b[0m"
++
++SYSTEMD_VERSION = "252.31-1~deb12u1"
++TASKS_MAX = 4751  # DefaultTasksMax=15% of threads-max (31677 for 4 GB)
++
++# unit -> description, unit file, enable state, sub state, main pid,
++# ExecStart lines (pid, text), docs, cgroup pids, memory, cpu seconds, start offset
++UNITS: dict[str, dict[str, Any]] = {
++    "ssh.service": {
++        "desc": "OpenBSD Secure Shell server",
++        "path": "/lib/systemd/system/ssh.service", "enable": "enabled",
++        "sub": "running", "main": (480, "sshd"),
++        "process": [(470, "ExecStartPre=/usr/sbin/sshd -t")],
++        "docs": ["man:sshd(8)", "man:sshd_config(5)"],
++        "cgroup": "/system.slice/ssh.service", "pids": [480],
++        "mem": 5.6, "cpu": 2.104, "at": 3.62,
++    },
++    "cron.service": {
++        "desc": "Regular background program processing daemon",
++        "path": "/lib/systemd/system/cron.service", "enable": "enabled",
++        "sub": "running", "main": (452, "cron"), "process": [],
++        "docs": ["man:cron(8)"],
++        "cgroup": "/system.slice/cron.service", "pids": [452],
++        "mem": 1.3, "cpu": 4.871, "at": 3.05,
++    },
++    "postgresql@15-main.service": {
++        "desc": "PostgreSQL Cluster 15-main",
++        "path": "/lib/systemd/system/postgresql@.service", "enable": "enabled-runtime",
++        "sub": "running", "main": (512, "postgres"),
++        "process": [(489, "ExecStart=/usr/bin/pg_ctlcluster --skip-systemctl-redirect 15-main start")],
++        "docs": [],
++        "cgroup": "/system.slice/system-postgresql.slice/postgresql@15-main.service",
++        "pids": [512, 514, 515, 517, 518, 519],
++        "mem": 31.4, "cpu": 33.218, "at": 6.41,
++    },
++    "postgresql.service": {
++        "desc": "PostgreSQL RDBMS",
++        "path": "/lib/systemd/system/postgresql.service", "enable": "enabled",
++        "sub": "exited", "main": None, "exited_pid": 522,
++        "process": [(522, "ExecStart=/bin/true")],
++        "docs": [], "cgroup": None, "pids": [], "mem": None, "cpu": 0.001, "at": 6.44,
++    },
++}
++ALIASES = {"sshd": "ssh.service", "sshd.service": "ssh.service"}
++
++# Loaded and active services on this Debian 12 server (list-units).
++SERVICES = [
++    ("apparmor.service", "exited", "Load AppArmor profiles"),
++    ("console-setup.service", "exited", "Set console font and keymap"),
++    ("cron.service", "running", "Regular background program processing daemon"),
++    ("dbus.service", "running", "D-Bus System Message Bus"),
++    ("e2scrub_reap.service", "exited", "Remove Stale Online ext4 Metadata Check Snapshots"),
++    ("getty@tty1.service", "running", "Getty on tty1"),
++    ("ifup@eth0.service", "exited", "ifup for eth0"),
++    ("keyboard-setup.service", "exited", "Set the console keyboard layout"),
++    ("kmod-static-nodes.service", "exited", "Create List of Static Device Nodes"),
++    ("networking.service", "exited", "Raise network interfaces"),
++    ("postgresql.service", "exited", "PostgreSQL RDBMS"),
++    ("postgresql@15-main.service", "running", "PostgreSQL Cluster 15-main"),
++    ("ssh.service", "running", "OpenBSD Secure Shell server"),
++    ("systemd-journal-flush.service", "exited", "Flush Journal to Persistent Storage"),
++    ("systemd-journald.service", "running", "Journal Service"),
++    ("systemd-logind.service", "running", "User Login Management"),
++    ("systemd-modules-load.service", "exited", "Load Kernel Modules"),
++    ("systemd-random-seed.service", "exited", "Load/Save Random Seed"),
++    ("systemd-remount-fs.service", "exited", "Remount Root and Kernel File Systems"),
++    ("systemd-sysctl.service", "exited", "Apply Kernel Variables"),
++    ("systemd-sysusers.service", "exited", "Create System Users"),
++    ("systemd-timesyncd.service", "running", "Network Time Synchronization"),
++    ("systemd-tmpfiles-setup-dev.service", "exited", "Create Static Device Nodes in /dev"),
++    ("systemd-tmpfiles-setup.service", "exited", "Create Volatile Files and Directories"),
++    ("systemd-udev-trigger.service", "exited", "Coldplug All udev Devices"),
++    ("systemd-udevd.service", "running", "Rule-based Manager for Device Events and Files"),
++    ("systemd-update-utmp.service", "exited", "Record System Boot/Shutdown in UTMP"),
++    ("systemd-user-sessions.service", "exited", "Permit User Sessions"),
++]
++
++# System cgroups and their processes (PIDs from cmdoutput.json).
++SYSTEM_CGROUPS = {
++    "/init.scope": [1],
++    "/system.slice/cron.service": [452],
++    "/system.slice/dbus.service": [453],
++    "/system.slice/ifup@eth0.service": [443],
++    "/system.slice/ssh.service": [480],
++    "/system.slice/system-getty.slice/getty@tty1.service": [478],
++    "/system.slice/system-postgresql.slice/postgresql@15-main.service": [512, 514, 515, 517, 518, 519],
++    "/system.slice/systemd-journald.service": [230],
++    "/system.slice/systemd-logind.service": [457],
++    "/system.slice/systemd-timesyncd.service": [421],
++    "/system.slice/systemd-udevd.service": [255],
++}
++
++TIMER_JOBS = [
++    # unit, description
++    ("logrotate.service", "Rotate log files"),
++    ("dpkg-db-backup.service", "Daily dpkg database backup service"),
++    ("apt-daily.service", "Daily apt download activities"),
++    ("apt-daily-upgrade.service", "Daily apt upgrade and clean activities"),
++    ("man-db.service", "Daily man-db regeneration"),
++    ("systemd-tmpfiles-clean.service", "Cleanup of Temporary Directories"),
++]
++
++
++def relative(t: float, now: float | None = None) -> str:
++    """format_timestamp_relative() of systemd 252."""
++    now = time.time() if now is None else now
++    d, s = (now - t, "ago") if now > t else (t - now, "left")
++    year, month, week, day, hour, minute = 31557600, 2629800, 604800, 86400, 3600, 60
++
++    def pl(n: int, w: str) -> str:
++        return f"{n} {w}" if n == 1 else f"{n} {w}s"
++
++    if d >= year:
++        return f"{pl(int(d // year), 'year')} {pl(int(d % year // month), 'month')} {s}"
++    if d >= month:
++        return f"{pl(int(d // month), 'month')} {pl(int(d % month // day), 'day')} {s}"
++    if d >= week:
++        return f"{pl(int(d // week), 'week')} {pl(int(d % week // day), 'day')} {s}"
++    if d >= 2 * day:
++        return f"{int(d // day)} days {s}"
++    if d >= 25 * hour:
++        return f"1 day {int((d - day) // hour)}h {s}"
++    if d >= 6 * hour:
++        return f"{int(d // hour)}h {s}"
++    if d >= hour:
++        return f"{int(d // hour)}h {int(d % hour // minute)}min {s}"
++    if d >= 5 * minute:
++        return f"{int(d // minute)}min {s}"
++    if d >= minute:
++        return f"{int(d // minute)}min {int(d % minute)}s {s}"
++    if d >= 1:
++        return f"{int(d)}s {s}"
++    if d >= 0.001:
++        return f"{int(d * 1000)}ms {s}"
++    return "now"
++
++
++def timespan(sec: float, accuracy: float = 0.001) -> str:
++    """format_timespan(): "2w 3d 4h", "33.218s", "1min 2.5s", "1ms"."""
++    units = [("y", 31557600), ("month", 2629800), ("w", 604800), ("d", 86400),
++             ("h", 3600), ("min", 60), ("s", 1)]
++    us = int(round(sec * 1e6))
++    acc = int(accuracy * 1e6)
++    if us <= 0:
++        return "0"
++    if us < 1_000_000:
++        return f"{us // 1000}ms" if us >= 1000 else f"{us}us"
++    parts = []
++    for name, size in units:
++        size_us = size * 1_000_000
++        if us < size_us or us < acc:
++            continue
++        n, us = divmod(us, size_us)
++        if name == "s" and us and acc < 1_000_000:
++            frac = f"{us // acc:0{len(str(1_000_000 // acc)) - 1}d}".rstrip("0")
++            parts.append(f"{n}.{frac}s" if frac else f"{n}s")
++            us = 0
++        else:
++            parts.append(f"{n}{name}")
++    return " ".join(parts)
++
++
++def stamp(t: float) -> str:
++    return time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(t))
++
++
++class Journal:
++    """The system journal of this boot: (time, ident, pid, unit, message)."""
++
++    def __init__(self, protocol: Any) -> None:
++        self.protocol = protocol
++        self.host = str(protocol.hostname)
++        self.boot = float(protocol.boot_time())
++        self.entries: list[tuple[float, str, int | None, str, str]] = []
++        self._build()
++        self.entries.sort(key=lambda e: e[0])
++
++    def add(self, t: float, ident: str, pid: int | None, unit: str, msg: str) -> None:
++        self.entries.append((t, ident, pid, unit, msg))
++
++    def _pid_at(self, t: float, rnd: random.Random) -> int:
++        """PIDs climb from the boot-time daemons to this session's."""
++        now = time.time()
++        lo, hi = 600, int(self.protocol.login_pid) - 400
++        frac = 0.0 if now <= self.boot else (t - self.boot) / (now - self.boot)
++        return int(lo + (hi - lo) * max(0.0, min(1.0, frac))) + rnd.randint(0, 40)
++
++    def _build(self) -> None:
++        b = self.boot
++        rnd = random.Random(int(b // 86400))
++        try:
++            version = self.protocol.fs.file_contents("/proc/version").decode().strip()
++        except Exception:
++            version = "Linux version 6.1.0-28-amd64"
++        s = "systemd"
++        self.add(b, "kernel", None, "", version)
++        self.add(b + 1.912, s, 1, "", "systemd 252.31-1~deb12u1 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified)")
++        self.add(b + 1.913, s, 1, "", "Detected virtualization kvm.")
++        self.add(b + 1.914, s, 1, "", "Detected architecture x86-64.")
++        self.add(b + 1.990, s, 1, "", f"Hostname set to <{self.host}>.")
++        self.add(b + 3.05, s, 1, "cron.service", "Started cron.service - Regular background program processing daemon.")
++        self.add(b + 3.06, s, 1, "ssh.service", "Starting ssh.service - OpenBSD Secure Shell server...")
++        self.add(b + 3.08, "cron", 452, "cron.service", "(CRON) INFO (pidfile fd = 3)")
++        self.add(b + 3.09, "cron", 452, "cron.service", "(CRON) INFO (Running @reboot jobs)")
++        self.add(b + 3.60, "sshd", 480, "ssh.service", "Server listening on 0.0.0.0 port 22.")
++        self.add(b + 3.61, "sshd", 480, "ssh.service", "Server listening on :: port 22.")
++        self.add(b + 3.62, s, 1, "ssh.service", "Started ssh.service - OpenBSD Secure Shell server.")
++        self.add(b + 5.62, s, 1, "postgresql@15-main.service", "Starting postgresql@15-main.service - PostgreSQL Cluster 15-main...")
++        self.add(b + 6.41, s, 1, "postgresql@15-main.service", "Started postgresql@15-main.service - PostgreSQL Cluster 15-main.")
++        self.add(b + 6.42, s, 1, "postgresql.service", "Starting postgresql.service - PostgreSQL RDBMS...")
++        self.add(b + 6.44, s, 1, "postgresql.service", "Finished postgresql.service - PostgreSQL RDBMS.")
++        self.add(b + 6.45, s, 1, "", "Reached target multi-user.target - Multi-User System.")
++        self.add(b + 6.46, s, 1, "", "Reached target graphical.target - Graphical Interface.")
++        self.add(b + 6.47, s, 1, "", "Starting systemd-update-utmp-runlevel.service - Record Runlevel Change in UTMP...")
++        self.add(b + 6.49, s, 1, "", "systemd-update-utmp-runlevel.service: Deactivated successfully.")
++        self.add(b + 6.50, s, 1, "", "Finished systemd-update-utmp-runlevel.service - Record Runlevel Change in UTMP.")
++        self.add(b + 6.51, s, 1, "", "Startup finished in 1.912s (kernel) + 4.598s (userspace) = 6.510s.")
++        self._cron(rnd)
++        self._timers(rnd)
++        self._login()
++        for e in getattr(self.protocol, "unit_events", []):
++            self.add(*e)
++
++    def _cron(self, rnd: random.Random) -> None:
++        """Debian /etc/crontab plus /etc/cron.d/pg-backup (02:30)."""
++        now = time.time()
++        day0 = self.boot - self.boot % 86400
++        jobs = []
++        d = day0
++        while d < now:
++            for h in range(24):
++                jobs.append((d + h * 3600 + 17 * 60, "cd / && run-parts --report /etc/cron.hourly"))
++            jobs.append((d + 2 * 3600 + 30 * 60, "/usr/local/bin/pg_backup.sh >/dev/null 2>&1"))
++            jobs.append((d + 6 * 3600 + 25 * 60, "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }"))
++            wd = time.gmtime(d).tm_wday  # Monday = 0
++            if wd == 6:
++                jobs.append((d + 6 * 3600 + 47 * 60, "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }"))
++            if time.gmtime(d).tm_mday == 1:
++                jobs.append((d + 6 * 3600 + 52 * 60, "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }"))
++            d += 86400
++        for t, cmd in sorted(jobs):
++            if t <= self.boot + 10 or t >= now:
++                continue
++            t += rnd.uniform(0.001, 0.02)
++            pid = self._pid_at(t, rnd)
++            u = "cron.service"
++            self.add(t, "CRON", pid, u, "pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)")
++            self.add(t + 0.001, "CRON", pid, u, f"(root) CMD ({cmd})")
++            if "pg_backup" in cmd:
++                # pg_dump | gzip; yem-ekle.py dates each backup file with the same
++                # duration, so the session closes when the file was written.
++                end = t + 3 + (int(t // 86400) * 7919 % 600) / 100.0
++            else:
++                end = t + rnd.uniform(0.002, 0.03)
++            self.add(end, "CRON", pid, u, "pam_unix(cron:session): session closed for user root")
++
++    def _timers(self, rnd: random.Random) -> None:
++        now = time.time()
++        day0 = self.boot - self.boot % 86400
++        runs: list[tuple[float, str, str]] = []
++        first_clean = self.boot + 15 * 60 + rnd.uniform(0, 30)
++        t = first_clean
++        while t < now:
++            runs.append((t, *TIMER_JOBS[5]))
++            t += 86400 + rnd.uniform(0, 60)
++        d = day0 + 86400
++        while d < now:
++            runs.append((d + rnd.uniform(0, 3600), *TIMER_JOBS[0]))
++            runs.append((d + rnd.uniform(0, 3600), *TIMER_JOBS[1]))
++            runs.append((d + 6 * 3600 + rnd.uniform(0, 12 * 3600), *TIMER_JOBS[2]))
++            runs.append((d + 18 * 3600 + rnd.uniform(0, 5 * 3600), *TIMER_JOBS[2]))
++            runs.append((d + 6 * 3600 + rnd.uniform(0, 3600), *TIMER_JOBS[3]))
++            runs.append((d + rnd.uniform(0, 12 * 3600), *TIMER_JOBS[4]))
++            d += 86400
++        for t, unit, desc in runs:
++            if t >= now - 5 or t <= self.boot + 10:
++                continue
++            dur = rnd.uniform(0.02, 0.4) if unit != "apt-daily.service" else rnd.uniform(1.0, 3.0)
++            self.add(t, "systemd", 1, unit, f"Starting {unit} - {desc}...")
++            self.add(t + dur, "systemd", 1, unit, f"{unit}: Deactivated successfully.")
++            self.add(t + dur + 0.0005, "systemd", 1, unit, f"Finished {unit} - {desc}.")
++
++    def _login(self) -> None:
++        p = self.protocol
++        t = float(getattr(p, "logintime", time.time()))
++        user, uid = logins.login_user(p), logins.login_uid(p)
++        mon, um, sid = logins.monitor_pid(p), logins.user_manager_pid(p), logins.session_id(p)
++        ssh = "ssh.service"
++        self.add(t, "sshd", mon, ssh, f"Accepted password for {user} from {p.clientIP} port {p.realClientPort} ssh2")
++        self.add(t + 0.012, "sshd", mon, ssh, f"pam_unix(sshd:session): session opened for user {user}(uid={uid}) by (uid=0)")
++        self.add(t + 0.019, "systemd-logind", 457, "", f"New session {sid} of user {user}.")
++        sl = f"user-{uid}.slice"
++        self.add(t + 0.024, "systemd", 1, "", f"Created slice {sl} - User Slice of UID {uid}.")
++        rd = f"user-runtime-dir@{uid}.service"
++        self.add(t + 0.027, "systemd", 1, rd, f"Starting {rd} - User Runtime Directory /run/user/{uid}...")
++        self.add(t + 0.035, "systemd", 1, rd, f"Finished {rd} - User Runtime Directory /run/user/{uid}.")
++        us = f"user@{uid}.service"
++        self.add(t + 0.039, "systemd", 1, us, f"Starting {us} - User Manager for UID {uid}...")
++        self.add(t + 0.046, "(systemd)", um, us, f"pam_unix(systemd-user:session): session opened for user {user}(uid={uid}) by (uid=0)")
++        for k, msg in enumerate(self.user_manager_lines()):
++            self.add(t + 0.081 + k * 0.002, "systemd", um, f"_user:{uid}", msg)
++        self.add(t + 0.112, "systemd", 1, us, f"Started {us} - User Manager for UID {uid}.")
++        self.add(t + 0.115, "systemd", 1, f"session-{sid}.scope", f"Started session-{sid}.scope - Session {sid} of User {user}.")
++
++    @staticmethod
++    def user_manager_lines() -> list[str]:
++        return [
++            "Queued start job for default target default.target.",
++            "Created slice app.slice - User Application Slice.",
++            "Reached target paths.target - Paths.",
++            "Reached target timers.target - Timers.",
++            "Reached target sockets.target - Sockets.",
++            "Reached target basic.target - Basic System.",
++            "Reached target default.target - Main User Target.",
++            "Startup finished in 87ms.",
++        ]
++
++    def line(self, e: tuple[float, str, int | None, str, str]) -> str:
++        t, ident, pid, _unit, msg = e
++        head = time.strftime("%b %d %H:%M:%S", time.localtime(t)) + f" {self.host} {ident}"
++        if pid is not None:
++            head += f"[{pid}]"
++        return f"{head}: {msg}"
++
++    def for_unit(self, unit: str) -> list[tuple[float, str, int | None, str, str]]:
++        return [e for e in self.entries if e[3] == unit]
++
++
++def can_read_journal(cmd: HoneyPotCommand) -> bool:
++    """root, or a member of adm / systemd-journal (/etc/group)."""
++    if int(cmd.user.get("uid", 0)) == 0:
++        return True
++    groups = cmd.fs._groups(cmd.user)  # gids from honeyfs /etc/group
++    return bool(groups & {4, 999})
++
++
++JOURNAL_HINT = (
++    "Hint: You are currently not seeing messages from other users and the system.\n"
++    "      Users in groups 'adm', 'systemd-journal' can see all messages.\n"
++    "      Pass -q to turn off this notice.\n"
++)
++
++
++class PagedCommand(HoneyPotCommand):
++    """Output through less -FRSXMK on a terminal: chopped at the screen width."""
++
++    def screen_cols(self) -> int:
++        try:
++            return int(self.protocol.user.windowSize[1])
++        except (AttributeError, TypeError, ValueError, IndexError):
++            return 80
++
++    def emit(self, lines: list[str]) -> None:
++        tty = self.stdout_isatty()
++        cols = self.screen_cols()
++        for ln in lines:
++            if not tty:
++                for code in (GREEN, GREY, BOLD, RED, NORMAL):
++                    ln = ln.replace(code, "")
++            else:
++                ln = chop(ln, cols)
++            self.write(ln + "\n")
++
++
++def chop(line: str, cols: int) -> str:
++    """Cut to cols visible characters, keeping ANSI colour codes."""
++    out, seen, i = "", 0, 0
++    while i < len(line):
++        if line[i] == "\x1b":
++            j = line.find("m", i)
++            if j < 0:
++                break
++            out += line[i : j + 1]
++            i = j + 1
++            continue
++        if seen >= cols:
++            i += 1
++            continue
++        out += line[i]
++        seen += 1
++        i += 1
++    return out
++
++
++class Command_systemctl(PagedCommand):
++    def unit_name(self, name: str) -> str:
++        if name in ALIASES:
++            return ALIASES[name]
++        if "." not in name.rsplit("@", 1)[-1] or name.endswith("@"):
++            name += ".service"
++        return ALIASES.get(name, name)
++
++    def states(self) -> dict[str, tuple[str, float]]:
++        """Per session: units stopped or restarted here."""
++        if not hasattr(self.protocol, "unit_states"):
++            self.protocol.unit_states = {}
++        return self.protocol.unit_states  # type: ignore[no-any-return]
++
++    def call(self) -> None:
++        args = [a for a in self.args if not a.startswith("-")]
++        flags = [a for a in self.args if a.startswith("-")]
++        if "--version" in flags:
++            self.write(f"systemd 252 ({SYSTEMD_VERSION})\n"
++                       "+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL "
++                       "+ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP "
++                       "+LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB "
++                       "+ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified\n")
++            return
++        if "-h" in flags or "--help" in flags:
++            self.write("systemctl [OPTIONS...] COMMAND ...\n\nQuery or send control commands to the system manager.\n")
++            return
++        if "--failed" in flags:
++            self.list_units([], failed=True)
++            return
++        verb = args[0] if args else "list-units"
++        units = args[1:]
++        if verb == "status":
++            self.status(units)
++        elif verb in ("list-units",):
++            self.list_units(flags)
++        elif verb in ("is-active", "is-failed", "is-enabled"):
++            self.is_query(verb, units, "-q" in flags or "--quiet" in flags)
++        elif verb in ("start", "stop", "restart", "reload", "try-restart", "reload-or-restart",
++                      "enable", "disable", "mask", "unmask", "daemon-reload", "kill"):
++            self.control(verb, units)
++        elif verb in ("cat", "show", "list-unit-files", "list-timers", "list-sockets",
++                      "list-dependencies", "edit", "reboot", "poweroff", "halt",
++                      "isolate", "set-property", "reset-failed", "get-default"):
++            self.errorWrite("Failed to connect to bus: Connection timed out\n")
++            self.exit_code = 1
++        else:
++            self.errorWrite(f"Unknown command verb '{verb}'.\n")
++            self.exit_code = 1
++
++    # ------------------------------------------------------------- queries
++    def active(self, unit: str) -> tuple[str, str, float]:
++        """(active state, sub state, since)."""
++        known = UNITS.get(unit)
++        state = self.states().get(unit)
++        if state is not None:
++            st, t = state
++            return (st, "dead" if st == "inactive" else known["sub"] if known else "running", t)
++        if known:
++            return ("active", known["sub"], self.protocol.boot_time() + known["at"])
++        if unit in dict((n, s) for n, s, _d in SERVICES):
++            sub = dict((n, s) for n, s, _d in SERVICES)[unit]
++            return ("active", sub, self.protocol.boot_time() + 3.0)
++        return ("inactive", "dead", 0.0)
++
++    def exists(self, unit: str) -> bool:
++        return unit in UNITS or unit in [n for n, _s, _d in SERVICES]
++
++    def is_query(self, verb: str, units: list[str], quiet: bool) -> None:
++        if not units:
++            self.errorWrite("Too few arguments.\n")
++            self.exit_code = 1
++            return
++        results = []
++        for u in units:
++            name = self.unit_name(u)
++            if verb == "is-enabled":
++                if not self.exists(name):
++                    self.errorWrite(f"Failed to get unit file state for {name}: No such file or directory\n")
++                    results.append(None)
++                    continue
++                st = UNITS[name]["enable"] if name in UNITS else "static" if "@" in name or "systemd-" in name else "enabled"
++                results.append(st in ("enabled", "enabled-runtime", "static", "alias"))
++                if not quiet:
++                    self.write(st + "\n")
++                continue
++            st, _sub, _t = self.active(name)
++            if verb == "is-active":
++                results.append(st == "active")
++                if not quiet:
++                    self.write(st + "\n")
++            else:
++                results.append(st == "failed")
++                if not quiet:
++                    self.write(st + "\n")
++        ok = any(results) if verb != "is-enabled" else all(r for r in results)
++        self.exit_code = 0 if ok else (1 if verb != "is-active" else 3)
++
++    def control(self, verb: str, units: list[str]) -> None:
++        if verb == "daemon-reload":
++            units = ["-"]
++        if not units:
++            self.errorWrite("Too few arguments.\n")
++            self.exit_code = 1
++            return
++        for u in units:
++            name = self.unit_name(u)
++            if int(self.user.get("uid", 0)) != 0:
++                if verb == "daemon-reload":
++                    self.errorWrite("Failed to reload daemon: Interactive authentication required.\n")
++                else:
++                    word = {"try-restart": "try-restart", "reload-or-restart": "reload-or-restart"}.get(verb, verb)
++                    self.errorWrite(f"Failed to {word} {name}: Interactive authentication required.\n"
++                                    f"See system logs and 'systemctl status {name}' for details.\n")
++                self.exit_code = 1
++                continue
++            if verb == "daemon-reload":
++                continue
++            if not self.exists(name):
++                self.errorWrite(f"Failed to {verb} {name}: Unit {name} not found.\n")
++                self.exit_code = 5
++                continue
++            # postgresql@.service: PartOf=postgresql.service, and the
++            # generator makes postgresql.service want each cluster.
++            group = [name]
++            if name == "postgresql.service":
++                group = ["postgresql.service", "postgresql@15-main.service"]
++            if verb == "stop":
++                for n in group:
++                    if self.active(n)[0] == "active":
++                        self.unit_event(n, "stop")
++            elif verb in ("start", "restart", "reload-or-restart", "try-restart"):
++                for n in reversed(group):
++                    running = self.active(n)[0] == "active"
++                    if verb == "try-restart" and not running:
++                        continue
++                    if running and verb != "start":
++                        self.unit_event(n, "stop")
++                    if not running or verb != "start":
++                        self.unit_event(n, "start")
++            elif verb == "reload" and name in UNITS and self.active(name)[0] == "active":
++                self.unit_event(name, "reload")
++
++    def unit_event(self, unit: str, what: str) -> None:
++        """Change the unit's state for this session and journal it the way
++        systemd 252 does (job status messages, unit.c resource line)."""
++        p = self.protocol
++        # Jobs run one after another: each starts when the previous ended.
++        now = max(time.time(), getattr(p, "unit_clock", 0.0))
++        u = UNITS.get(unit)
++        desc = u["desc"] if u else dict((n, d) for n, _s, d in SERVICES).get(unit, unit)
++        ev = p.__dict__.setdefault("unit_events", [])
++        slow = unit == "postgresql@15-main.service"  # pg_ctl waits for the postmaster
++        if what == "stop":
++            end = now + (0.18 if slow else 0.004)
++            ev.append((now, "systemd", 1, unit, f"Stopping {unit} - {desc}..."))
++            ev.append((end, "systemd", 1, unit, f"{unit}: Deactivated successfully."))
++            ev.append((end + 0.0002, "systemd", 1, unit, f"Stopped {unit} - {desc}."))
++            if u and u["cpu"] > 1:
++                ev.append((end + 0.0003, "systemd", 1, unit, f"{unit}: Consumed {timespan(u['cpu'])} CPU time."))
++            self.states()[unit] = ("inactive", end + 0.0002)
++        elif what == "start":
++            end = now + (0.62 if slow else 0.004)
++            ev.append((now, "systemd", 1, unit, f"Starting {unit} - {desc}..."))
++            done = "Finished" if u and u["sub"] == "exited" else "Started"
++            ev.append((end, "systemd", 1, unit, f"{done} {unit} - {desc}."))
++            self.states()[unit] = ("active", end)
++        else:
++            end = now + 0.05
++            ev.append((now, "systemd", 1, unit, f"Reloading {unit} - {desc}..."))
++            ev.append((end, "systemd", 1, unit, f"Reloaded {unit} - {desc}."))
++        p.unit_clock = end + 0.001
++
++    # -------------------------------------------------------------- status
++    def status(self, units: list[str]) -> None:
++        if not units:
++            self.system_status()
++            return
++        lines: list[str] = []
++        first = True
++        for u in units:
++            name = self.unit_name(u)
++            if not self.exists(name):
++                self.errorWrite(f"Unit {name} could not be found.\n")
++                self.exit_code = 4
++                continue
++            if not first:
++                lines.append("")
++            first = False
++            lines += self.unit_status(name)
++            st, _sub, _t = self.active(name)
++            if st != "active" and self.exit_code == 0:
++                self.exit_code = 3
++        self.emit(lines)
++
++    def unit_status(self, name: str) -> list[str]:
++        u = UNITS.get(name)
++        desc = u["desc"] if u else dict((n, d) for n, _s, d in SERVICES)[name]
++        path = u["path"] if u else f"/lib/systemd/system/{name.split('@')[0] + ('@.service' if '@' in name else '')}"
++        enable = u["enable"] if u else "static"
++        st, sub, since = self.active(name)
++        on = GREEN if st == "active" else ""
++        off = NORMAL if on else ""
++        glyph = "●" if st == "active" else "○"
++        out = [f"{on}{glyph}{off} {name} - {desc}"]
++        en_on = GREEN if enable == "enabled" else ""
++        en_off = NORMAL if en_on else ""
++        preset = "" if enable in ("static", "generated", "transient", "alias") else f"; preset: {GREEN}enabled{NORMAL}"
++        out.append(f"     Loaded: loaded ({path}; {en_on}{enable}{en_off}{preset})")
++        out.append(f"     Active: {on}{st} ({sub}){off} since {stamp(since)}; {relative(since)}")
++        if st != "active":
++            boot_since = self.protocol.boot_time() + (u["at"] if u else 3.0)
++            out.append(f"   Duration: {timespan(since - boot_since, 1)}")
++            out += self.journal_tail(name, since)
++            return out
++        docs = u["docs"] if u else []
++        for k, d in enumerate(docs):
++            out.append(f"   {'Docs:' if k == 0 else '':>9} {d}")
++        restarted = False
++        if u:
++            for pid, text in u["process"]:
++                out.append(f"    Process: {pid} {text} (code=exited, status=0/SUCCESS)")
++            if u["main"] and not restarted:
++                out.append(f"   Main PID: {u['main'][0]} ({u['main'][1]})")
++            elif u.get("exited_pid"):
++                out.append(f"   Main PID: {u['exited_pid']} (code=exited, status=0/SUCCESS)")
++            if u["pids"]:
++                out.append(f"      Tasks: {len(u['pids'])}{GREY} (limit: {TASKS_MAX}){NORMAL}")
++            if u["mem"] is not None:
++                out.append(f"     Memory: {u['mem']:.1f}M")
++            up = max(1.0, time.time() - self.protocol.boot_time())
++            cpu = u["cpu"] if u["sub"] != "running" else u["cpu"] * (0.9 + 0.1 * min(1.0, up / 1209600))
++            out.append(f"        CPU: {timespan(cpu)}")
++            if u["cgroup"] and not restarted:
++                out.append(f"     CGroup: {u['cgroup']}")
++                out += self.cgroup_lines({u["cgroup"]: u["pids"]}, u["cgroup"], " " * 13)
++        out += self.journal_tail(name, since)
++        return out
++
++    def journal_tail(self, name: str, since: float) -> list[str]:
++        if not can_read_journal(self):
++            return ["", "Warning: some journal files were not opened due to insufficient permissions."]
++        j = Journal(self.protocol)
++        entries = [e for e in j.for_unit(name) if e[0] >= since - 10]
++        if not entries:
++            return []
++        return [""] + [j.line(e) for e in entries[-10:]]
++
++    # ---------------------------------------------------------- cgroups
++    def cmdlines(self) -> dict[int, str]:
++        procs = {int(p["PID"]): str(p["COMMAND"]) for p in self.protocol.user.server.process or []}
++        p = self.protocol
++        user = logins.login_user(p)
++        um = logins.user_manager_pid(p)
++        procs[um] = "/lib/systemd/systemd --user"
++        procs[um + 1] = "(sd-pam)"
++        if user == "root":
++            procs[int(p.login_pid)] = "sshd: root@pts/0"
++        else:
++            procs[logins.monitor_pid(p)] = f"sshd: {user} [priv]"
++            procs[int(p.login_pid)] = f"sshd: {user}@pts/0"
++        for item in p.cmdstack:
++            if hasattr(item, "queue_line") and getattr(item, "interactive", False):
++                procs[int(item.pid)] = "-bash"
++        procs[int(self.pid)] = " ".join(["systemctl", *self.args])
++        procs[int(self.pid) + 1] = "less"
++        return procs
++
++    def cgroup_lines(self, groups: dict[str, list[int]], root: str, prefix: str) -> list[str]:
++        """dump_processes() of bus-unit-procs.c."""
++        # Through the pager systemctl prints full width (get_output_flags():
++        # OUTPUT_FULL_WIDTH when pager_have()), so nothing is ellipsized here.
++        cmd = self.cmdlines()
++        tree: dict[str, set[str]] = {}
++        for path in groups:
++            parts = path.strip("/").split("/")
++            for k in range(len(parts)):
++                parent = "/" + "/".join(parts[:k]) if k else "/"
++                child = "/" + "/".join(parts[: k + 1])
++                tree.setdefault(parent.rstrip("/") or "/", set()).add(child)
++
++        def dump(path: str, pre: str) -> list[str]:
++            out: list[str] = []
++            pids = sorted(groups.get(path, []))
++            kids = sorted(tree.get(path, set()))
++            if pids:
++                width = len(str(pids[-1]))
++                for i, pid in enumerate(pids):
++                    more = i + 1 < len(pids) or bool(kids)
++                    g = "├─" if more else "└─"
++                    out.append(f"{pre}{g}{GREY}{pid:>{width}} {cmd.get(pid, '?')}{NORMAL}")
++            for i, k in enumerate(kids):
++                more = i + 1 < len(kids)
++                out.append(f"{pre}{'├─' if more else '└─'}{posixpath.basename(k)}")
++                out += dump(k, pre + ("│ " if more else "  "))
++            return out
++
++        return dump(root, prefix)
++
++    def system_status(self) -> None:
++        p = self.protocol
++        boot = p.boot_time()
++        uid = logins.login_uid(p)
++        sid = logins.session_id(p)
++        um = logins.user_manager_pid(p)
++        groups = dict(SYSTEM_CGROUPS)
++        session = sorted({int(p.login_pid), logins.monitor_pid(p), int(self.pid), int(self.pid) + 1}
++                         | {int(i.pid) for i in p.cmdstack
++                            if hasattr(i, "queue_line") and getattr(i, "interactive", False)})
++        groups[f"/user.slice/user-{uid}.slice/session-{sid}.scope"] = session
++        groups[f"/user.slice/user-{uid}.slice/user@{uid}.service/init.scope"] = [um, um + 1]
++        lines = [
++            f"{GREEN}●{NORMAL} {p.hostname}",
++            f"    State: {GREEN}running{NORMAL}",
++            "    Units: 241 loaded (incl. loaded aliases)",
++            "     Jobs: 0 queued",
++            "   Failed: 0 units",
++            f"    Since: {stamp(boot)}; {relative(boot)}",
++            f"  systemd: {SYSTEMD_VERSION}",
++            "   CGroup: /",
++        ]
++        lines += self.cgroup_lines(groups, "/", " " * 11)
++        self.emit(lines)
++
++    # ---------------------------------------------------------- list-units
++    def list_units(self, flags: list[str], failed: bool = False) -> None:
++        rows = [] if failed else [(n, "loaded", "active", s, d) for n, s, d in SERVICES]
++        rows = [(n, lo, *self.active(n)[:2], d) if n in UNITS else (n, lo, a, s, d)
++                for n, lo, a, s, d in rows]
++        if "--state=running" in flags:
++            rows = [r for r in rows if r[3] == "running"]
++        if "--no-legend" in flags:
++            legend = False
++        else:
++            legend = True
++        widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in
++                  enumerate(("UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"))]
++        out = []
++        if legend:
++            head = "  " + " ".join(h.ljust(widths[i]) for i, h in enumerate(("UNIT", "LOAD", "ACTIVE", "SUB"))) + " DESCRIPTION"
++            out.append(head)
++        for r in rows:
++            out.append("  " + " ".join(r[i].ljust(widths[i]) for i in range(4)) + " " + r[4])
++        if legend:
++            if rows:
++                out += ["", "LOAD   = Reflects whether the unit definition was properly loaded.",
++                        "ACTIVE = The high-level unit activation state, i.e. generalization of SUB.",
++                        "SUB    = The low-level unit activation state, values depend on unit type."]
++                out.append(f"{BOLD}{len(rows)} loaded units listed.{NORMAL} {GREY}Pass --all to see loaded but inactive units, too.{NORMAL}"
++                           if not failed and "--state=running" not in flags else f"{len(rows)} loaded units listed.")
++                if not failed and "--state=running" not in flags:
++                    out.append(f"{GREY}To show all installed unit files use 'systemctl list-unit-files'.{NORMAL}")
++            else:
++                out.append(f"{RED}0 loaded units listed.{NORMAL}")
++        self.emit(out)
++
++
++class Command_journalctl(PagedCommand):
++    def call(self) -> None:
++        units: list[str] = []
++        lines_n: int | None = None
++        follow = reverse = quiet = kernel = False
++        idents: list[str] = []
++        args = list(self.args)
++        i = 0
++        while i < len(args):
++            a = args[i]
++            val = None
++            if a.startswith("--") and "=" in a:
++                a, val = a.split("=", 1)
++            elif a[:2] in ("-u", "-n", "-t") and len(a) > 2 and not a.startswith("--"):
++                a, val = a[:2], a[2:]
++
++            def take() -> str:
++                nonlocal i
++                if val is not None:
++                    return val
++                i += 1
++                return args[i] if i < len(args) else ""
++
++            if a in ("-u", "--unit"):
++                units.append(take())
++            elif a in ("-t", "--identifier"):
++                idents.append(take())
++            elif a in ("-n", "--lines"):
++                if val is not None or (i + 1 < len(args) and args[i + 1].lstrip("+").isdigit()):
++                    v = take()
++                    lines_n = int(v.lstrip("+")) if v.lstrip("+").isdigit() else 10
++                else:
++                    lines_n = 10
++            elif a in ("-f", "--follow"):
++                follow = True
++            elif a in ("-r", "--reverse"):
++                reverse = True
++            elif a in ("-q", "--quiet"):
++                quiet = True
++            elif a in ("-k", "--dmesg"):
++                kernel = True
++            elif a in ("-e", "--pager-end"):
++                lines_n = lines_n or 1000
++            elif a == "--disk-usage":
++                self.write("Archived and active journals take up 24.0M in the file system.\n")
++                return
++            elif a == "--list-boots":
++                boot = self.protocol.boot_time()
++                self.write("IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n")
++                self.write(f"  0 {self.boot_id()} {stamp(boot)} {stamp(time.time())}\n")
++                return
++            elif a in ("-o", "--output", "-p", "--priority", "-S", "--since", "-U", "--until",
++                       "-b", "--boot", "-g", "--grep"):
++                if a in ("-o", "--output", "-p", "--priority", "-S", "--since", "-U", "--until",
++                         "-g", "--grep"):
++                    take()
++            elif a in ("-h", "--help"):
++                self.write("journalctl [OPTIONS...] [MATCHES...]\n\nQuery the journal.\n")
++                return
++            elif a == "--version":
++                self.write(f"systemd 252 ({SYSTEMD_VERSION})\n")
++                return
++            i += 1
++
++        if follow and lines_n is None:
++            lines_n = 10
++        root = can_read_journal(self)
++        if not root and not quiet:
++            self.errorWrite(JOURNAL_HINT)
++        j = Journal(self.protocol)
++        if root:
++            entries = j.entries
++        else:
++            uid = int(self.user.get("uid", 0))
++            entries = [e for e in j.entries if e[3] == f"_user:{uid}"] if uid == logins.login_uid(self.protocol) else []
++        if kernel:
++            entries = [e for e in entries if e[1] == "kernel"]
++        if units:
++            names = set()
++            for u in units:
++                n = ALIASES.get(u, u)
++                if "." not in n:
++                    n += ".service"
++                names.add(ALIASES.get(n, n))
++            entries = [e for e in entries if e[3] in names]
++        if idents:
++            entries = [e for e in entries if e[1] in idents]
++        if lines_n is not None:
++            entries = entries[-lines_n:] if lines_n else []
++        if reverse:
++            entries = list(reversed(entries))
++        if not entries:
++            self.write("-- No entries --\n")
++        else:
++            self.emit([j.line(e) for e in entries])
++        if follow:
++            self.following = True
++
++    def boot_id(self) -> str:
++        rnd = random.Random(int(self.protocol.boot_time()) // 86400 * 7)
++        return "%032x" % rnd.getrandbits(128)
++
++    def start(self) -> None:
++        self.following = False
++        self.call()
++        if not self.following:
++            self.exit()
++
++
++commands["/usr/bin/systemctl"] = Command_systemctl
++commands["/bin/systemctl"] = Command_systemctl
++commands["systemctl"] = Command_systemctl
++commands["/usr/bin/journalctl"] = Command_journalctl
++commands["/bin/journalctl"] = Command_journalctl
++commands["journalctl"] = Command_journalctl
+diff --git a/src/cowrie/commands/wc.py b/src/cowrie/commands/wc.py
+index e810876..9ec9eb8 100644
+--- a/src/cowrie/commands/wc.py
++++ b/src/cowrie/commands/wc.py
+@@ -17,7 +17,7 @@ from __future__ import annotations
+ import getopt
+ 
+ from cowrie.shell.command import HoneyPotCommand
+-from cowrie.shell.fs import A_SIZE, FileNotFound
++from cowrie.shell.fs import A_SIZE, FileNotFound, ReadDenied
+ from cowrie.shell.pipe import FD_FILE_INPUT
+ 
+ commands = {}
+@@ -227,6 +227,10 @@ or available locally via: info '(coreutils) wc invocation'
+                 continue
+             try:
+                 contents = self.fs.file_contents(path)
++            except ReadDenied:
++                self.errorWrite(f"wc: {name}: Permission denied\n")
++                self.exit_code = 1
++                continue
+             except FileNotFound:
+                 self.errorWrite(f"wc: {name}: No such file or directory\n")
+                 self.exit_code = 1
+diff --git a/src/cowrie/commands/which.py b/src/cowrie/commands/which.py
+index 06404f7..6606d65 100644
+--- a/src/cowrie/commands/which.py
++++ b/src/cowrie/commands/which.py
+@@ -23,15 +23,19 @@ class Command_which(HoneyPotCommand):
+         if not len(self.args) or "PATH" not in self.environ:
+             return
+ 
+-        # Look up each file
+-        for f in self.args:
++        # Debian's which (debianutils) prints the first match on PATH, or
++        # every match with -a.
++        show_all = "-a" in self.args
++        for f in [a for a in self.args if a != "-a"]:
+             found = False
+             for path in self.environ["PATH"].split(":"):
+                 resolved = self.fs.resolve_path(f, path)
+ 
+-                if self.fs.exists(resolved):
++                if self.fs.exists(resolved) and not self.fs.isdir(resolved):
+                     self.write(f"{path}/{f}\n")
+                     found = True
++                    if not show_all:
++                        break
+             if not found:
+                 # A name not found prints nothing but makes which fail.
+                 self.exit_code = 1
+diff --git a/src/cowrie/commands/zcat.py b/src/cowrie/commands/zcat.py
+new file mode 100644
+index 0000000..43de795
+--- /dev/null
++++ b/src/cowrie/commands/zcat.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""zcat from gzip 1.12 (Debian 12).
++
++Debian's /usr/bin/zcat is a shell script that runs `gzip -cd "$@"`, so its
++messages are gzip's own (gzip.c: progerror(), "not in gzip format",
++"is a directory -- ignored", "compressed data not read from a terminal").
++"""
++
++from __future__ import annotations
++
++import zlib
++
++from cowrie.shell.command import HoneyPotCommand
++from cowrie.shell.fs import FileNotFound, ReadDenied
++
++commands = {}
++
++
++def gunzip(data: bytes) -> bytes | None:
++    """Every gzip member in data, concatenated, as gzip -d reads them;
++    None when the data does not start with the gzip magic."""
++    if data[:2] != b"\x1f\x8b":
++        return None
++    out = b""
++    while data[:2] == b"\x1f\x8b":
++        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
++        out += d.decompress(data)
++        data = d.unused_data
++    return out
++
++
++class Command_zcat(HoneyPotCommand):
++    consumes_stdin = True
++
++    def call(self) -> None:
++        files = [a for a in self.args if a == "-" or not a.startswith("-")]
++        if any(a in ("-h", "--help") for a in self.args):
++            self.write("Usage: /usr/bin/zcat [OPTION]... [FILE]...\n"
++                       "Uncompress FILEs to standard output.\n")
++            return
++        if any(a in ("-V", "--version") for a in self.args):
++            self.write("zcat (gzip) 1.12\nCopyright (C) 2007, 2011-2018 Free Software Foundation, Inc.\n")
++            return
++        if not files:
++            files = ["-"]
++        for arg in files:
++            if arg == "-":
++                if self.input_data is None:
++                    self.errorWrite("gzip: compressed data not read from a terminal. "
++                                    "Use -f to force decompression.\nFor help, type: gzip -h\n")
++                    self.exit_code = 1
++                    continue
++                data, name = self.input_data, "stdin"
++            else:
++                path = self.fs.resolve_path(arg, self.cwd)
++                if self.fs.isdir(path):
++                    self.errorWrite(f"gzip: {arg} is a directory -- ignored\n")
++                    self.exit_code = 2 if self.exit_code == 0 else self.exit_code
++                    continue
++                try:
++                    data, name = self.fs.file_contents(path), arg
++                except ReadDenied:
++                    self.errorWrite(f"gzip: {arg}: Permission denied\n")
++                    self.exit_code = 1
++                    continue
++                except FileNotFound:
++                    self.errorWrite(f"gzip: {arg}: No such file or directory\n")
++                    self.exit_code = 1
++                    continue
++            try:
++                out = gunzip(data)
++            except zlib.error:
++                self.errorWrite(f"gzip: {name}: invalid compressed data--format violated\n")
++                self.exit_code = 1
++                continue
++            if out is None:
++                self.errorWrite(f"gzip: {name}: not in gzip format\n")
++                self.exit_code = 1
++                continue
++            self.writeBytes(out)
++
++
++commands["/usr/bin/zcat"] = Command_zcat
++commands["/bin/zcat"] = Command_zcat
++commands["zcat"] = Command_zcat
+diff --git a/src/cowrie/shell/command.py b/src/cowrie/shell/command.py
+index 8828fa2..a2a7da9 100644
+--- a/src/cowrie/shell/command.py
++++ b/src/cowrie/shell/command.py
+@@ -112,6 +112,8 @@ class HoneyPotCommand:
+             self.comm = posixpath.basename(argv0)[:15]
+             self.start_time = time.time()
+         self.fs = self.protocol.fs
++        # Whose permissions file reads are checked against (fs.permitted).
++        self.fs.acting_user = self.user
+         self.data: bytes = b""  # output data
+         # used to store STDIN data passed via PIPE
+         self.input_data: bytes | None = None
+@@ -129,6 +131,12 @@ class HoneyPotCommand:
+             self.writefn = cast("Callable[[bytes], None]", pp.outReceived)
+             self.errorWritefn = cast("Callable[[bytes], None]", pp.errReceived)
+ 
++    def stdout_isatty(self) -> bool:
++        """True when stdout is the terminal, as isatty(1) would say: not a
++        pipe, a file or a capture. ls, ps and ss change their layout on it."""
++        target = getattr(self.pp, "targets", {}).get(1)
++        return bool(target) and target[0] == "terminal"
++
+     def write(self, data: str) -> None:
+         """
+         Write a string to the user on stdout
+diff --git a/src/cowrie/shell/fs.py b/src/cowrie/shell/fs.py
+index 375dfea..0eef69b 100644
+--- a/src/cowrie/shell/fs.py
++++ b/src/cowrie/shell/fs.py
+@@ -96,6 +96,14 @@ class FileNotFound(Exception):
+     """
+ 
+ 
++class ReadDenied(FileNotFound):
++    """
++    EACCES on a read by a non-root user. A FileNotFound subclass, so every
++    caller that does not know about it still refuses the read; the common
++    commands report it as "Permission denied".
++    """
++
++
+ class PermissionDenied(Exception):
+     """
+     Our implementation is rather naive for now
+@@ -192,7 +200,7 @@ class HoneyPotFilesystem:
+         cwdpieces: list[str] = []
+ 
+         # If a path within home directory is specified, convert it to an absolute path
+-        if pathspec.startswith("~/"):
++        if pathspec == "~" or pathspec.startswith("~/"):
+             path = self.home + pathspec[1:]
+         else:
+             path = pathspec
+@@ -304,6 +312,47 @@ class HoneyPotFilesystem:
+             # cwd = '/'.join((cwd, piece))
+         return p
+ 
++    def _mode_bits(self, node: Node, uid: int, gids: set[int]) -> int:
++        mode = int(node[A_MODE])
++        if node[A_UID] == uid:
++            return (mode >> 6) & 7
++        if node[A_GID] in gids:
++            return (mode >> 3) & 7
++        return mode & 7
++
++    def _groups(self, user: dict[str, Any]) -> set[int]:
++        gids = {int(user.get("gid", -1))}
++        try:
++            from cowrie.shell.pwd import Group
++
++            for g in Group().group:
++                if str(user.get("username")) in str(g["gr_mem"]).split(","):
++                    gids.add(int(g["gr_gid"]))
++        except Exception:
++            pass
++        return gids
++
++    def permitted(self, path: str, want: str, user: dict[str, Any] | None) -> bool:
++        """POSIX access check for a non-root user: search (x) on every
++        directory on the way, then r, w or x on the target. Missing paths
++        are allowed here so the caller reports them as missing."""
++        if not user or int(user.get("uid", 0)) == 0:
++            return True
++        uid = int(user["uid"])
++        gids = self._groups(user)
++        current = "/"
++        for piece in [p for p in path.strip("/").split("/") if p]:
++            node = self.getfile(current)
++            if node is None:
++                return True
++            if not self._mode_bits(node, uid, gids) & 1:
++                return False
++            current = posixpath.join(current, piece)
++        node = self.getfile(path)
++        if node is None:
++            return True
++        return bool(self._mode_bits(node, uid, gids) & {"r": 4, "w": 2, "x": 1}[want])
++
+     def file_contents(self, target: str) -> bytes:
+         """
+         Retrieve the content of a file in the honeyfs
+@@ -321,6 +370,8 @@ class HoneyPotFilesystem:
+             raise FileNotFound
+         if f[A_TYPE] == T_DIR:
+             raise IsADirectoryError
++        if not self.permitted(path, "r", getattr(self, "acting_user", None)):
++            raise ReadDenied
+         if path in self.generated_files:
+             return self.generated_files[path]()
+         if f[A_TYPE] == T_FILE and f[A_REALFILE]:
+@@ -674,6 +725,30 @@ class HoneyPotFilesystem:
+     def realpath(self, path: str) -> str:
+         return path
+ 
++    def real_dir(self, path: str) -> str:
++        """The directory path with its symlinks resolved (/bin -> /usr/bin).
++        Link targets in the pickle are already resolved paths (createfs.py
++        stores realpath() without the leading slash), so one step per
++        component is enough."""
++        real = "/"
++        for piece in [p for p in path.strip("/").split("/") if p]:
++            cand = posixpath.join(real, piece)
++            node = self.getfile(cand, follow_symlinks=False)
++            if node is not None and node[A_TYPE] == T_LINK and node[A_TARGET]:
++                target = str(node[A_TARGET])
++                cand = target if target.startswith("/") else "/" + target
++            real = cand
++        return real
++
++    def shown_target(self, target: str, linkdir: str) -> str:
++        """What readlink(1) and ls -l show for a link in linkdir. The pickle
++        keeps relative targets as paths from / (usr/lib/os-release); a real
++        system keeps them relative to the link's own directory
++        (../usr/lib/os-release, as ln -s and dh_link write them)."""
++        if not target or target.startswith("/"):
++            return target
++        return posixpath.relpath("/" + target, self.real_dir(linkdir))
++
+     def update_size(self, filename: str, size: int) -> None:
+         self._ensure_private_fs()
+         f: Node | None = self.getfile(filename)
+diff --git a/src/cowrie/shell/logins.py b/src/cowrie/shell/logins.py
+new file mode 100644
+index 0000000..ce1dbed
+--- /dev/null
++++ b/src/cowrie/shell/logins.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""This SSH login as the emulated host's processes and journal see it.
++
++ps, ss, netstat, systemctl and journalctl must agree on the same PIDs:
++
++  OpenSSH 9.2 (Debian 12): the listener (sockets.SSHD_PID) forks one
++  process per connection. A root login runs as that process
++  ("sshd: root@pts/0"); any other user gets a root monitor
++  ("sshd: admin [priv]") and an unprivileged child ("sshd: admin@pts/0").
++  pam_systemd then starts the user's manager, "systemd --user", and its
++  "(sd-pam)" helper, before sshd forks the login shell.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from cowrie.shell import sockets
++
++
++def login_user(protocol: Any) -> str:
++    if protocol.cmdstack:
++        return str(protocol.cmdstack[0].user["username"])
++    return "root"
++
++
++def login_uid(protocol: Any) -> int:
++    if protocol.cmdstack:
++        return int(protocol.cmdstack[0].user["uid"])
++    return 0
++
++
++def monitor_pid(protocol: Any) -> int:
++    """The sshd process that authenticated the user and logs for it."""
++    pid = int(protocol.login_pid)
++    return pid if login_user(protocol) == "root" else pid - 31
++
++
++def user_manager_pid(protocol: Any) -> int:
++    """systemd --user; (sd-pam) is the next PID."""
++    return monitor_pid(protocol) + (2 if login_user(protocol) == "root" else 3)
++
++
++def session_id(protocol: Any) -> int:
++    """systemd-logind numbers sessions from 1 since boot."""
++    return max(1, int(getattr(protocol, "sessionno", 1) or 1))
++
++
++def listener_pid() -> int:
++    return sockets.SSHD_PID
+diff --git a/src/cowrie/shell/protocol.py b/src/cowrie/shell/protocol.py
+index 49eb85b..febe6d5 100644
+--- a/src/cowrie/shell/protocol.py
++++ b/src/cowrie/shell/protocol.py
+@@ -90,9 +90,14 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+         self.cmdstack = []
+         # The last process ID handed out in this session. Each new shell takes
+         # the next one, so $$ grows the way PIDs do on a busy host.
+-        self.last_pid: int = random.randint(2000, 30000)
++        # Above every PID in [shell] processes (cmdoutput.json): a session
++        # opened 14 days after boot gets a higher PID than the boot-time daemons.
++        self.last_pid: int = random.randint(18000, 32000)
+         # The session's sshd process: the parent of the login shell.
+         self.login_pid: int = self.last_pid
++        # pam_systemd starts the user's "systemd --user" and "(sd-pam)" at
++        # login, before sshd forks the shell (cowrie.shell.session).
++        self.last_pid += 4
+ 
+     def next_pid(self) -> int:
+         """Allocate a process ID for a new process in this session."""
+diff --git a/src/cowrie/shell/script.py b/src/cowrie/shell/script.py
+index de0f5d9..362efe5 100644
+--- a/src/cowrie/shell/script.py
++++ b/src/cowrie/shell/script.py
+@@ -27,7 +27,7 @@ from __future__ import annotations
+ from typing import TYPE_CHECKING
+ 
+ from cowrie.shell.bashparse import max_input_size
+-from cowrie.shell.fs import FileNotFound
++from cowrie.shell.fs import FileNotFound, ReadDenied
+ from cowrie.shell.honeypot import HoneyPotShell
+ 
+ if TYPE_CHECKING:
+@@ -109,6 +109,12 @@ def run_script_file(
+ 
+     try:
+         contents = command.fs.file_contents(path)
++    except ReadDenied:
++        # bash opens the script to read it after execve() returns ENOEXEC; a
++        # file with x but no r for this user fails there with EACCES (126).
++        command.errorWrite(f"{command.shell.error_prefix()}{name}: Permission denied\n")
++        command.exit_code = 126
++        return
+     except (FileNotFound, FileNotFoundError):
+         command.errorWrite(not_found_message)
+         command.exit_code = 127
+diff --git a/src/cowrie/shell/sockets.py b/src/cowrie/shell/sockets.py
+new file mode 100644
+index 0000000..d477d1c
+--- /dev/null
++++ b/src/cowrie/shell/sockets.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""The emulated host's sockets, shared by netstat and ss.
++
++Debian 12 database server: sshd on 0.0.0.0:22 and [::]:22, PostgreSQL 15 on
++localhost only (listen_addresses default, our postgresql.conf), dhclient on
++udp 68, plus this session's own SSH connection. PIDs match
++[shell] processes (cmdoutput.json): sshd 480, postgres 512, dhclient 443.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++SSHD_PID = 480
++POSTGRES_PID = 512
++DHCLIENT_PID = 443
++
++# Listen backlog shown as Send-Q: sshd 128 (SSH_LISTEN_BACKLOG),
++# PostgreSQL 2 * MaxBackends = 2 * (100 + 3 + 1 + 8 + 10) = 244.
++INET = [
++    # proto, family, state, recvq, sendq, laddr, lport, raddr, rport, (comm, pid, fd)
++    ("tcp", 4, "LISTEN", 0, 128, "0.0.0.0", 22, "0.0.0.0", "*", ("sshd", SSHD_PID, 3)),
++    ("tcp", 4, "LISTEN", 0, 244, "127.0.0.1", 5432, "0.0.0.0", "*", ("postgres", POSTGRES_PID, 6)),
++    ("tcp", 6, "LISTEN", 0, 128, "::", 22, "::", "*", ("sshd", SSHD_PID, 4)),
++    ("tcp", 6, "LISTEN", 0, 244, "::1", 5432, "::", "*", ("postgres", POSTGRES_PID, 5)),
++    ("udp", 4, "UNCONN", 0, 0, "0.0.0.0", 68, "0.0.0.0", "*", ("dhclient", DHCLIENT_PID, 7)),
++]
++
++SERVICES = {22: "ssh", 5432: "postgresql", 68: "bootpc"}
++
++# (refcnt, flags, type, state, inode, path, (comm, pid))
++UNIX_LISTEN = [
++    (2, "[ ACC ]", "STREAM", "LISTENING", 13261, "/run/systemd/private", ("systemd", 1)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 13263, "/run/systemd/userdb/io.systemd.DynamicUser", ("systemd", 1)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 13264, "/run/systemd/io.system.ManagedOOM", ("systemd", 1)),
++    (2, "[ ACC ]", "SEQPACKET", "LISTENING", 13279, "/run/udev/control", ("systemd", 1)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 13283, "/run/systemd/journal/stdout", ("systemd", 1)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 13887, "/run/systemd/journal/io.systemd.journal", ("systemd-journal", 230)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 16127, "/run/dbus/system_bus_socket", ("systemd", 1)),
++    (2, "[ ACC ]", "STREAM", "LISTENING", 18862, "/var/run/postgresql/.s.PGSQL.5432", ("postgres", POSTGRES_PID)),
++]
++UNIX_OTHER = [
++    (11, "[ ]", "DGRAM", "", 13285, "/run/systemd/journal/dev-log", ("systemd", 1)),
++    (7, "[ ]", "DGRAM", "", 13289, "/run/systemd/journal/socket", ("systemd", 1)),
++    (2, "[ ]", "DGRAM", "", 13257, "/run/systemd/notify", ("systemd", 1)),
++    (3, "[ ]", "STREAM", "CONNECTED", 16410, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++    (3, "[ ]", "STREAM", "CONNECTED", 16384, "", ("dbus-daemon", 453)),
++    (3, "[ ]", "STREAM", "CONNECTED", 16401, "/run/dbus/system_bus_socket", ("dbus-daemon", 453)),
++    (3, "[ ]", "STREAM", "CONNECTED", 16422, "", ("systemd-logind", 457)),
++    (3, "[ ]", "STREAM", "CONNECTED", 16433, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++    (3, "[ ]", "STREAM", "CONNECTED", 17204, "", ("cron", 452)),
++    (3, "[ ]", "STREAM", "CONNECTED", 17215, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++    (2, "[ ]", "DGRAM", "", 18871, "", ("postgres", POSTGRES_PID)),
++    (3, "[ ]", "STREAM", "CONNECTED", 18905, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++    (3, "[ ]", "STREAM", "CONNECTED", 18234, "", ("sshd", SSHD_PID)),
++    (3, "[ ]", "STREAM", "CONNECTED", 18247, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++    (3, "[ ]", "STREAM", "CONNECTED", 17890, "", ("systemd-timesyn", 421)),
++    (3, "[ ]", "STREAM", "CONNECTED", 17893, "/run/systemd/journal/stdout", ("systemd-journal", 230)),
++]
++
++
++def session_socket(protocol: Any) -> tuple:
++    """This SSH connection, as the server sees it (sshd's port 22)."""
++    login_user = (
++        str(protocol.cmdstack[0].user["username"]) if protocol.cmdstack else "root"
++    )
++    owner = int(protocol.login_pid) if login_user == "root" else int(protocol.login_pid) - 31
++    return (
++        "tcp",
++        4,
++        "ESTAB",
++        0,
++        0,
++        str(protocol.kippoIP),
++        22,
++        str(protocol.clientIP),
++        int(protocol.realClientPort),
++        ("sshd", owner, 4),
++    )
++
++
++# ---------------------------------------------------------------- interfaces
++# One Ethernet interface, eth0 (as dhclient in cmdoutput.json), on the
++# address cowrie is reached at. KVM-style MAC (52:54:00, as on most cloud
++# hosts), fixed per hostname so every command shows the same one.
++
++import hashlib  # noqa: E402
++import ipaddress  # noqa: E402
++
++
++def host_net(protocol: Any) -> dict[str, Any]:
++    ip = str(protocol.kippoIP)
++    try:
++        net = ipaddress.ip_network(f"{ip}/24", strict=False)
++    except ValueError:
++        ip = "10.0.0.5"
++        net = ipaddress.ip_network(f"{ip}/24", strict=False)
++    h = hashlib.sha256(str(protocol.hostname).encode()).digest()
++    mac = [0x52, 0x54, 0x00, h[0], h[1], h[2]]
++    eui = [mac[0] ^ 0x02, *mac[1:3], 0xFF, 0xFE, *mac[3:]]
++    ll = ipaddress.IPv6Address(
++        bytes([0xFE, 0x80] + [0] * 6 + eui)
++    )
++    up = max(1.0, float(protocol.uptime()))
++    rx_bytes = int(up * (1800 + h[3] * 4))
++    tx_bytes = int(up * (700 + h[4] * 3))
++    lo_bytes = int(up * (90 + h[5]))
++    return {
++        "ip": ip,
++        "prefix": 24,
++        "netmask": "255.255.255.0",
++        "broadcast": str(net.broadcast_address),
++        "network": str(net.network_address),
++        "gateway": str(net.network_address + 1),
++        "mac": ":".join(f"{b:02x}" for b in mac),
++        "ll6": str(ll),
++        "rx_bytes": rx_bytes,
++        "rx_packets": rx_bytes // 612,
++        "tx_bytes": tx_bytes,
++        "tx_packets": tx_bytes // 389,
++        "lo_bytes": lo_bytes,
++        "lo_packets": lo_bytes // 211,
++        "lease_left": 86400 - int(up) % 43200,
++    }
++
++
++# Processes of each unit systemctl can stop in a session (cmdoutput.json PIDs).
++UNIT_PIDS = {
++    "postgresql@15-main.service": [POSTGRES_PID, 514, 515, 517, 518, 519],
++    "ssh.service": [SSHD_PID],
++    "cron.service": [452],
++}
++
++
++def stopped_pids(protocol: Any) -> set[int]:
++    """PIDs of units stopped with systemctl in this session."""
++    out: set[int] = set()
++    for unit, (state, _t) in getattr(protocol, "unit_states", {}).items():
++        if state == "inactive":
++            out.update(UNIT_PIDS.get(unit, []))
++    return out
++
++
++def live_inet(protocol: Any) -> list[tuple]:
++    gone = stopped_pids(protocol)
++    return [r for r in INET if r[9][1] not in gone]
++
++
++def live_unix(rows: list[tuple], protocol: Any) -> list[tuple]:
++    gone = stopped_pids(protocol)
++    return [r for r in rows if r[6][1] not in gone]
+diff --git a/src/cowrie/test/test_ls.py b/src/cowrie/test/test_ls.py
+index 73253b7..877f442 100644
+--- a/src/cowrie/test/test_ls.py
++++ b/src/cowrie/test/test_ls.py
+@@ -42,8 +42,10 @@ class ShellLsCommandTests(unittest.TestCase):
+         self.proto.lineReceived(b"ls /\n")
+         self.assertEqual(
+             self.tr.value(),
+-            b"bin   boot  dev   etc   home  lib   lib64 media mnt   opt   proc  root  run\n"
+-            b"sbin  srv   sys   tmp   usr   var\n" + PROMPT,
++            # GNU ls: names run down the columns, each column as wide as
++            # its longest name plus two spaces, as few rows as fit 80 columns.
++            b"bin   dev  home  lib64  mnt  proc  run   srv  tmp  var\n"
++            b"boot  etc  lib   media  opt  root  sbin  sys  usr\n" + PROMPT,
+         )
+ 
+     def test_ls_lines_end_without_padding(self) -> None:
+@@ -60,8 +62,10 @@ class ShellLsCommandTests(unittest.TestCase):
+     def test_ls_command_003(self) -> None:
+         self.proto.lineReceived(b"ls -l /\n")
+         output = self.tr.value()
+-        self.assertIn(b"drwxr-xr-x 1 root root 4096 ", output)
+-        self.assertIn(b"lrwxrwxrwx 1 root root    7 ", output)
++        # Link counts are real (2 + subdirectories) and the columns are
++        # right-aligned to the widest value, as GNU ls does.
++        self.assertIn(b"drwxr-xr-x  2 root root 4096 ", output)
++        self.assertIn(b"lrwxrwxrwx  1 root root    7 ", output)
+         self.assertIn(b" bin -> usr/bin\n", output)
+         self.assertTrue(output.endswith(PROMPT))
+ 
+@@ -69,7 +73,7 @@ class ShellLsCommandTests(unittest.TestCase):
+         self.proto.lineReceived(b"ls -lh /\n")
+         output = self.tr.value()
+         # -h prints human-readable sizes (4096 -> 4.0K)
+-        self.assertIn(b"drwxr-xr-x 1 root root 4.0K ", output)
++        self.assertIn(b"drwxr-xr-x  2 root root 4.0K ", output)
+         self.assertNotIn(b" 4096 ", output)
+         self.assertTrue(output.endswith(PROMPT))
+ 
+diff --git a/src/cowrie/test/test_script_execution.py b/src/cowrie/test/test_script_execution.py
+index baf61e3..c0a89fd 100644
+--- a/src/cowrie/test/test_script_execution.py
++++ b/src/cowrie/test/test_script_execution.py
+@@ -388,8 +388,15 @@ class ExecuteBitTests(unittest.TestCase):
+         proto.lineReceived(b"/tmp/f; echo rc=$?")
+         self.assertIn(b"-bash: /tmp/f: Permission denied\nrc=126\n", tr.value())
+ 
++        # x without r: execve() returns ENOEXEC for a script, and bash's
++        # own open() of it for reading then fails with EACCES.
+         proto.fs.chmod("/tmp/f", 0o751)
+         tr.clear()
+         proto.lineReceived(b"/tmp/f; echo rc=$?")
++        self.assertIn(b"-bash: /tmp/f: Permission denied\nrc=126\n", tr.value())
++
++        proto.fs.chmod("/tmp/f", 0o755)
++        tr.clear()
++        proto.lineReceived(b"/tmp/f; echo rc=$?")
+         self.assertIn(b"rc=0\n", tr.value())
+         self.assertNotIn(b"Permission denied", tr.value())
+diff --git a/src/cowrie/test/test_su.py b/src/cowrie/test/test_su.py
+index 672fde1..fd86233 100644
+--- a/src/cowrie/test/test_su.py
++++ b/src/cowrie/test/test_su.py
+@@ -203,8 +203,10 @@ class SuPasswordPromptTests(unittest.TestCase):
+         self.proto.lineReceived(b"secret\n")
+ 
+         output = self.tr.value()
+-        # Should have newline after password, then command output
+-        self.assertIn(b"\nroot\n", output)
++        # The newline after the hidden password is the echo of Enter, which
++        # RecvLine's keystroke handler writes (lineReceived here bypasses it);
++        # su itself adds no second one, so the output starts with the command's.
++        self.assertTrue(output.startswith(b"root\n"), output)
+ 
+ 
+ class SuEnvironmentTests(unittest.TestCase):

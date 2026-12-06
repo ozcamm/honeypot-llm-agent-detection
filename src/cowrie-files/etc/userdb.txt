@@ -1,0 +1,3 @@
+root:x:admin
+postgres:x:postgres
+admin:x:admin123

@@ -1,0 +1,3921 @@
+diff --git a/src/cowrie/commands/__init__.py b/src/cowrie/commands/__init__.py
+index d086ef03..22ea3985 100644
+--- a/src/cowrie/commands/__init__.py
++++ b/src/cowrie/commands/__init__.py
+@@ -17,11 +17,13 @@ command_modules = [
+     "chmod",
+     "chpasswd",
+     "coreutils",
++    "coreutils2",
+     "crontab",
+     "curl",
+     "cut",
+     "dd",
+     "dig",
++    "dpkg",
+     "du",
+     "env",
+     "ethtool",
+@@ -33,7 +35,9 @@ command_modules = [
+     "gcc",
+     "git",
+     "grep",
++    "gzip",
+     "id",
++    "kill",
+     "ifconfig",
+     "ip",
+     "iptables",
+@@ -47,6 +51,7 @@ command_modules = [
+     "storage",
+     "sysinfo",
+     "nohup",
++    "openssl",
+     "perl",
+     "ping",
+     "postgres",
+@@ -58,6 +63,7 @@ command_modules = [
+     "service",
+     "sleep",
+     "ssh",
++    "sshkeygen",
+     "su",
+     "sudo",
+     "systemctl",
+diff --git a/src/cowrie/commands/base.py b/src/cowrie/commands/base.py
+index c0b3044d..e349a07f 100644
+--- a/src/cowrie/commands/base.py
++++ b/src/cowrie/commands/base.py
+@@ -830,7 +830,6 @@ class Command_nop(HoneyPotCommand):
+ commands["umask"] = Command_nop
+ commands["alias"] = Command_nop
+ commands["jobs"] = Command_nop
+-commands["kill"] = Command_nop
+ commands["/bin/kill"] = Command_nop
+ commands["/bin/pkill"] = Command_nop
+ commands["/bin/killall"] = Command_nop
+diff --git a/src/cowrie/commands/cat.py b/src/cowrie/commands/cat.py
+index afdba7ba..2ca3a7f0 100644
+--- a/src/cowrie/commands/cat.py
++++ b/src/cowrie/commands/cat.py
+@@ -84,15 +84,23 @@ class Command_cat(HoneyPotCommand):
+         """
+         if inb is None:
+             return
++        if not self.number:
++            # GNU cat copies the bytes as they are: no newline is added to
++            # a file that does not end in one (cat f | wc -c == size of f).
++            self.writeBytes(inb)
++            return
+ 
++        # cat -n: "%6d\t" before each line (coreutils src/cat.c next_line_num)
+         lines = inb.split(b"\n")
+-        if lines[-1] == b"":
+-            lines.pop()
++        last = lines.pop()
+         for line in lines:
+-            if self.number:
+-                self.write(f"{self.linenumber:>6}  ")
+-                self.linenumber = self.linenumber + 1
++            self.write(f"{self.linenumber:>6}\t")
++            self.linenumber = self.linenumber + 1
+             self.writeBytes(line + b"\n")
++        if last:
++            self.write(f"{self.linenumber:>6}\t")
++            self.linenumber = self.linenumber + 1
++            self.writeBytes(last)
+ 
+     def lineReceived(self, line: str) -> None:
+         """
+@@ -105,7 +113,8 @@ class Command_cat(HoneyPotCommand):
+             input=line,
+         )
+ 
+-        self.output(line.encode("utf-8"))
++        data = line.encode("utf-8")
++        self.output(data if data.endswith(b"\n") else data + b"\n")
+ 
+     def eofReceived(self) -> None:
+         """
+diff --git a/src/cowrie/commands/coreutils2.py b/src/cowrie/commands/coreutils2.py
+new file mode 100644
+index 00000000..cf4b3a59
+--- /dev/null
++++ b/src/cowrie/commands/coreutils2.py
+@@ -0,0 +1,1677 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""More Debian 12 programs that upstream cowrie answered with "cannot
++execute binary file: Exec format error": GNU coreutils 9.1 (mktemp,
++timeout, nice, tac, expr, od), diffutils 3.8 (cmp, diff), util-linux
++2.38.1 (more, whereis), procps-ng 4.0.2 (vmstat, sysctl), glibc 2.36 ldd
++and the coreutils stty.
++
++Messages and layouts were checked against the programs' sources (procps
++v4.0.2 src/vmstat.c, the strings of Debian 12's own cmp, diff and coreutils
++binaries) and against the same tools run side by side (GNU coreutils 9.4,
++diffutils 3.10, util-linux 2.39.3, procps 4.0.4 whose formats these
++commands share). Where a value cannot be known (kernel counters, library
++load addresses) it is made up consistently with the rest of the machine.
++"""
++
++from __future__ import annotations
++
++import difflib
++import posixpath
++import random
++import re
++import stat
++import string
++import struct
++import time
++from typing import Any
++
++from cowrie.commands.coreutils import InputCommand
++from cowrie.shell import fs
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++
++def register(name: str, cls: Any, sbin: bool = False) -> None:
++    for d in (("/usr/sbin", "/sbin") if sbin else ("/usr/bin", "/bin")):
++        commands[f"{d}/{name}"] = cls
++    commands[name] = cls
++
++
++def try_help(cmd: HoneyPotCommand, prog: str, msg: str | None = None, code: int = 1) -> None:
++    if msg:
++        cmd.errorWrite(f"{prog}: {msg}\n")
++    cmd.errorWrite(f"Try '{prog} --help' for more information.\n")
++    cmd.exit_code = code
++
++
++def has_tty(cmd: HoneyPotCommand) -> bool:
++    terminal = getattr(cmd.protocol, "terminal", None)
++    return bool(getattr(terminal, "has_pty", True))
++
++
++def window(cmd: HoneyPotCommand) -> tuple[int, int]:
++    """(rows, cols) of the session's terminal."""
++    size = getattr(getattr(cmd.protocol, "user", None), "windowSize", None)
++    try:
++        return int(size[0]) or 24, int(size[1]) or 80
++    except (TypeError, ValueError, IndexError):
++        return 24, 80
++
++
++def read_file(cmd: HoneyPotCommand, prog: str, name: str) -> bytes | None:
++    """The bytes of name (or stdin for "-"), or None after printing the
++    error the coreutils / diffutils programs print."""
++    if name == "-":
++        return cmd.input_data or b""
++    path = cmd.fs.resolve_path(name, cmd.cwd)
++    try:
++        return cmd.fs.file_contents(path)
++    except fs.ReadDenied:
++        cmd.errorWrite(f"{prog}: {name}: Permission denied\n")
++    except IsADirectoryError:
++        cmd.errorWrite(f"{prog}: {name}: Is a directory\n")
++    except Exception:
++        cmd.errorWrite(f"{prog}: {name}: No such file or directory\n")
++    return None
++
++
++def run_program(cmd: HoneyPotCommand, prog: str, argv: list[str], setup: Any = None) -> bool:
++    """exec argv in cmd's place, as timeout and nice do with execvp(3).
++    False (after coreutils' message, status 127) when it is not found."""
++    from cowrie.shell.pipe import PipeProtocol
++
++    name = argv[0]
++    paths = str(cmd.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")).split(":")
++    cmdclass = cmd.protocol.getCommand(name, paths, cmd.cwd)
++    if cmdclass is None:
++        msg = "failed to run command " if prog == "timeout" else ""
++        cmd.errorWrite(f"{prog}: {msg}‘{name}’: No such file or directory\n")
++        cmd.exit(127)
++        return False
++
++    class Execed(cmdclass):  # type: ignore[valid-type,misc]
++        def __init__(self, *a: Any, **k: Any) -> None:
++            super().__init__(*a, **k)
++            if setup is not None:
++                setup(self)
++
++    Execed.__name__ = cmdclass.__name__
++    pp = PipeProtocol(cmd.protocol, cmdclass, argv[1:], cmd.input_data, cmd.pp.targets,
++                      cwd=cmd.cwd, user=dict(cmd.user))
++    pp.stdin_from_pipe = getattr(cmd.pp, "stdin_from_pipe", False)
++    cmd.exec_command(pp, Execed, *argv[1:])
++    return True
++
++
++# ------------------------------------------------------------------ mktemp
++class Command_mktemp(HoneyPotCommand):
++    """coreutils 9.1 mktemp: create a file (0600) or directory (0700) with
++    the X's of the template replaced, and print its name."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        directory = dry = quiet = use_t = False
++        tmpdir: str | None = None
++        tmpdir_given = False
++        suffix: str | None = None
++        names: list[str] = []
++        while args:
++            a = args.pop(0)
++            if a == "--":
++                names += args
++                break
++            if a in ("-d", "--directory"):
++                directory = True
++            elif a in ("-u", "--dry-run"):
++                dry = True
++            elif a in ("-q", "--quiet"):
++                quiet = True
++            elif a == "-t":
++                use_t = True
++            elif a == "-p":
++                if not args:
++                    try_help(self, "mktemp", "option requires an argument -- 'p'")
++                    return
++                tmpdir, tmpdir_given = args.pop(0), True
++            elif a.startswith("-p") and len(a) > 2:
++                tmpdir, tmpdir_given = a[2:], True
++            elif a == "--tmpdir":
++                tmpdir, tmpdir_given = None, True
++            elif a.startswith("--tmpdir="):
++                tmpdir, tmpdir_given = a[9:], True
++            elif a.startswith("--suffix="):
++                suffix = a[9:]
++            elif a == "--version":
++                self.write(version("mktemp", "Jim Meyering and Eric Blake"))
++                return
++            elif a == "--help":
++                self.write("Usage: mktemp [OPTION]... [TEMPLATE]\n")
++                return
++            elif a.startswith("-") and len(a) > 1:
++                bad = a[2:] if a.startswith("--") else a[1]
++                try_help(self, "mktemp", f"unrecognized option '{a}'" if a.startswith("--") else f"invalid option -- '{bad}'")
++                return
++            else:
++                names.append(a)
++        if len(names) > 1:
++            try_help(self, "mktemp", "too many templates")
++            return
++        if names:
++            template = names[0]
++        else:
++            template = "tmp.XXXXXXXXXX"
++            tmpdir_given = True
++        if suffix is None:
++            if not template.endswith("X"):
++                cut = template.rfind("X")
++                suffix = template[cut + 1:] if cut >= 0 else ""
++                template = template[: cut + 1] if cut >= 0 else template
++            else:
++                suffix = ""
++        elif not template.endswith("X"):
++            self.err(f"with --suffix, template ‘{template}’ must end in X", quiet)
++            return
++        xs = len(template) - len(template.rstrip("X"))
++        if xs < 3:
++            self.err(f"too few X's in template ‘{template}{suffix}’", quiet)
++            return
++        if use_t or tmpdir_given:
++            if tmpdir is None:
++                tmpdir = str(self.environ.get("TMPDIR") or "/tmp")
++            if "/" in template and (use_t or tmpdir_given) and names:
++                self.err(f"invalid template, ‘{template}{suffix}’, contains directory separator", quiet)
++                return
++            shown_dir = tmpdir.rstrip("/") if tmpdir != "/" else ""
++            display = f"{shown_dir}/{template}"
++        else:
++            display = template
++        chars = string.ascii_letters + string.digits
++        name = template[:-xs] + "".join(random.choice(chars) for _ in range(xs)) + suffix
++        display = display[: len(display) - xs] + name[len(template) - xs:]
++        path = self.fs.resolve_path(display, self.cwd)
++        parent = posixpath.dirname(path)
++        kind = "directory" if directory else "file"
++        if not self.fs.exists(parent) or not self.fs.isdir(parent):
++            self.err(f"failed to create {kind} via template ‘{display[:len(display) - xs - len(suffix)]}{'X' * xs}{suffix}’: No such file or directory", quiet)
++            return
++        if not dry and not self.fs.permitted(parent, "w", self.user):
++            self.err(f"failed to create {kind} via template ‘{display[:len(display) - xs - len(suffix)]}{'X' * xs}{suffix}’: Permission denied", quiet)
++            return
++        if not dry:
++            uid, gid = int(self.user["uid"]), int(self.user["gid"])
++            if directory:
++                self.fs.mkdir(path, uid, gid, 4096, stat.S_IFDIR | 0o700)
++            else:
++                self.fs.mkfile(path, uid, gid, 0, stat.S_IFREG | 0o600)
++        self.write(display + "\n")
++
++    def err(self, msg: str, quiet: bool) -> None:
++        if not quiet:
++            self.errorWrite(f"mktemp: {msg}\n")
++        self.exit_code = 1
++
++
++def version(prog: str, authors: str) -> str:
++    return (
++        f"{prog} (GNU coreutils) 9.1\n"
++        "Copyright (C) 2022 Free Software Foundation, Inc.\n"
++        "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
++        "This is free software: you are free to change and redistribute it.\n"
++        "There is NO WARRANTY, to the extent permitted by law.\n\n"
++        f"Written by {authors}.\n"
++    )
++
++
++# ------------------------------------------------------------------ timeout
++_DURATION = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)([smhd]?)$")
++
++
++def parse_duration(text: str) -> float | None:
++    m = _DURATION.match(text)
++    if not m:
++        return None
++    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
++
++
++class Command_timeout(HoneyPotCommand):
++    """coreutils 9.1 timeout: run a command and stop it with 124 (or
++    128+signal with --preserve-status) when it outlives the duration."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        preserve = False
++        signum = 15
++        while args and args[0].startswith("-") and args[0] != "-":
++            a = args.pop(0)
++            if a == "--":
++                break
++            if a in ("--preserve-status", "--foreground", "-v", "--verbose"):
++                preserve = preserve or a == "--preserve-status"
++                continue
++            if a in ("-s", "-k") or a in ("--signal", "--kill-after"):
++                if not args:
++                    try_help(self, "timeout", f"option requires an argument -- '{a[-1]}'", 125)
++                    return
++                val = args.pop(0)
++                if a in ("-s", "--signal"):
++                    from cowrie.commands.kill import signal_number
++
++                    n = signal_number(val)
++                    if n is None:
++                        self.errorWrite(f"timeout: {val}: invalid signal\n")
++                        try_help(self, "timeout", None, 125)
++                        return
++                    signum = n
++                continue
++            if a.startswith(("--signal=", "--kill-after=")) or (a[:2] in ("-s", "-k") and len(a) > 2):
++                continue
++            if a == "--help":
++                self.write("Usage: timeout [OPTION] DURATION COMMAND [ARG]...\n  or:  timeout [OPTION]\n")
++                return
++            if a == "--version":
++                self.write(version("timeout", "Padraig Brady"))
++                return
++            try_help(self, "timeout", f"invalid option -- '{a[1:2]}'" if not a.startswith("--") else f"unrecognized option '{a}'", 125)
++            return
++        if len(args) < 2:
++            try_help(self, "timeout", None, 125)
++            return
++        duration = parse_duration(args[0])
++        if duration is None:
++            try_help(self, "timeout", f"invalid time interval ‘{args[0]}’", 125)
++            return
++        status = 128 + signum if preserve else 124
++        holder: dict[str, Any] = {}
++        if not run_program(self, "timeout", args[1:], lambda obj: holder.setdefault("obj", obj)):
++            return
++        obj = holder.get("obj")
++        if obj is None or obj.exited or duration == 0:
++            return
++        from twisted.internet import reactor
++
++        def expire() -> None:
++            if not obj.exited and obj in obj.protocol.cmdstack:
++                try:
++                    obj.exit(status)
++                except Exception:
++                    pass
++
++        reactor.callLater(duration, expire)  # type: ignore[attr-defined]
++
++
++# ------------------------------------------------------------------ nice
++class Command_nice(HoneyPotCommand):
++    """coreutils 9.1 nice: print the niceness, or run a command with it
++    raised (lowering it needs root: a warning, and the command still runs)."""
++
++    niceness = 0
++
++    def call(self) -> None:
++        args = list(self.args)
++        adjust: str | None = None
++        if args and re.match(r"^-[-+]?\d+$", args[0]) and not args[0].startswith("--"):
++            adjust = args.pop(0)[1:]
++        elif args and args[0] in ("-n", "--adjustment"):
++            args.pop(0)
++            if not args:
++                try_help(self, "nice", "option requires an argument -- 'n'", 125)
++                return
++            adjust = args.pop(0)
++        elif args and args[0].startswith("-n") and len(args[0]) > 2:
++            adjust = args.pop(0)[2:]
++        elif args and args[0].startswith("--adjustment="):
++            adjust = args.pop(0)[13:]
++        elif args and args[0] == "--version":
++            self.write(version("nice", "David MacKenzie"))
++            return
++        elif args and args[0] == "--help":
++            self.write("Usage: nice [OPTION] [COMMAND [ARG]...]\n")
++            return
++        elif args and args[0].startswith("-") and args[0] not in ("-", "--"):
++            try_help(self, "nice", f"invalid option -- '{args[0][1:2]}'", 125)
++            return
++        if args and args[0] == "--":
++            args.pop(0)
++        if adjust is not None and not re.match(r"^[-+]?\d+$", adjust):
++            self.errorWrite(f"nice: invalid adjustment ‘{adjust}’\n")
++            self.exit_code = 125
++            return
++        current = int(getattr(self, "niceness", 0))
++        if not args:
++            if adjust is not None:
++                try_help(self, "nice", "a command must be given with an adjustment", 125)
++                return
++            self.write(f"{current}\n")
++            return
++        new = max(-20, min(19, current + (int(adjust) if adjust is not None else 10)))
++        if new < current and int(self.user.get("uid", 0)) != 0:
++            self.errorWrite("nice: cannot set niceness: Permission denied\n")
++            new = current
++
++        def setup(obj: Any) -> None:
++            obj.niceness = new
++
++        run_program(self, "nice", args, setup)
++
++
++# ------------------------------------------------------------------ tac
++class Command_tac(InputCommand):
++    prog = "tac"
++
++    def operands(self) -> list[str]:
++        return [a for a in self.args if a != "--"]
++
++    def consume(self, data: bytes, name: str) -> None:
++        records = re.findall(rb"[^\n]*\n|[^\n]+$", data)
++        self.writeBytes(b"".join(reversed(records)))
++
++
++# ------------------------------------------------------------------ expr
++class ExprError(Exception):
++    def __init__(self, msg: str, code: int = 2) -> None:
++        super().__init__(msg)
++        self.code = code
++
++
++def _is_int(v: str) -> bool:
++    return re.fullmatch(r"-?\d+", v) is not None
++
++
++def _null(v: str) -> bool:
++    if v == "":
++        return True
++    s = v[1:] if v.startswith("-") else v
++    return s != "" and set(s) == {"0"}
++
++
++def _bre(pattern: str) -> str:
++    """POSIX basic regex to Python's syntax."""
++    out = ""
++    i = 0
++    while i < len(pattern):
++        c = pattern[i]
++        if c == "\\" and i + 1 < len(pattern):
++            n = pattern[i + 1]
++            out += {"(": "(", ")": ")", "{": "{", "}": "}", "|": "|"}.get(n, re.escape(n) if n not in "123456789wWsSbB<>" else "\\" + n)
++            i += 2
++            continue
++        if c in "(){}+?|":
++            out += "\\" + c
++        elif c == "*" and (not out or out.endswith(("(", "|"))):
++            out += "\\*"
++        else:
++            out += c
++        i += 1
++    return out
++
++
++class Expr:
++    def __init__(self, args: list[str]) -> None:
++        self.a = args
++        self.i = 0
++
++    def peek(self, tok: str) -> bool:
++        return self.i < len(self.a) and self.a[self.i] == tok
++
++    def take(self) -> str:
++        if self.i >= len(self.a):
++            raise ExprError(f"syntax error: missing argument after ‘{self.a[self.i - 1]}’")
++        self.i += 1
++        return self.a[self.i - 1]
++
++    def run(self) -> str:
++        v = self.e_or()
++        if self.i < len(self.a):
++            raise ExprError(f"syntax error: unexpected argument ‘{self.a[self.i]}’")
++        return v
++
++    def e_or(self) -> str:
++        left = self.e_and()
++        while self.peek("|"):
++            self.i += 1
++            right = self.e_and()
++            if _null(left):
++                left = "0" if _null(right) else right
++        return left
++
++    def e_and(self) -> str:
++        left = self.e_cmp()
++        while self.peek("&"):
++            self.i += 1
++            right = self.e_cmp()
++            if _null(left) or _null(right):
++                left = "0"
++        return left
++
++    def e_cmp(self) -> str:
++        left = self.e_add()
++        ops = ("<", "<=", "=", "==", "!=", ">=", ">")
++        while self.i < len(self.a) and self.a[self.i] in ops:
++            op = self.take()
++            right = self.e_add()
++            if _is_int(left) and _is_int(right):
++                x: Any = int(left)
++                y: Any = int(right)
++            else:
++                x, y = left, right
++            res = {"<": x < y, "<=": x <= y, "=": x == y, "==": x == y,
++                   "!=": x != y, ">=": x >= y, ">": x > y}[op]
++            left = "1" if res else "0"
++        return left
++
++    def e_add(self) -> str:
++        left = self.e_mul()
++        while self.i < len(self.a) and self.a[self.i] in ("+", "-"):
++            op = self.take()
++            right = self.e_mul()
++            x, y = self.ints(left, right)
++            left = str(x + y if op == "+" else x - y)
++        return left
++
++    def e_mul(self) -> str:
++        left = self.e_match()
++        while self.i < len(self.a) and self.a[self.i] in ("*", "/", "%"):
++            op = self.take()
++            right = self.e_match()
++            x, y = self.ints(left, right)
++            if op != "*" and y == 0:
++                raise ExprError("division by zero")
++            if op == "*":
++                left = str(x * y)
++            else:
++                q = abs(x) // abs(y) * (1 if (x >= 0) == (y >= 0) else -1)
++                left = str(q if op == "/" else x - q * y)
++        return left
++
++    @staticmethod
++    def ints(a: str, b: str) -> tuple[int, int]:
++        if not (_is_int(a) and _is_int(b)):
++            raise ExprError("non-integer argument")
++        return int(a), int(b)
++
++    def e_match(self) -> str:
++        left = self.e_prim()
++        while self.peek(":"):
++            self.i += 1
++            right = self.e_prim()
++            left = self.match(left, right)
++        return left
++
++    @staticmethod
++    def match(s: str, pat: str) -> str:
++        try:
++            rx = re.compile(_bre(pat))
++        except re.error:
++            raise ExprError("Invalid regular expression") from None
++        m = rx.match(s)
++        if rx.groups:
++            return (m.group(1) or "") if m else ""
++        return str(len(m.group(0)) if m else 0)
++
++    def e_prim(self) -> str:
++        if self.i >= len(self.a):
++            raise ExprError(f"syntax error: missing argument after ‘{self.a[self.i - 1]}’")
++        tok = self.a[self.i]
++        if tok == "+" and self.i + 1 < len(self.a):
++            self.i += 1
++            return self.take()
++        if tok == "length":
++            self.i += 1
++            return str(len(self.e_prim()))
++        if tok == "match":
++            self.i += 1
++            s = self.e_prim()
++            return self.match(s, self.e_prim())
++        if tok == "index":
++            self.i += 1
++            s = self.e_prim()
++            chars = self.e_prim()
++            pos = [i + 1 for i, c in enumerate(s) if c in chars]
++            return str(pos[0] if pos else 0)
++        if tok == "substr":
++            self.i += 1
++            s = self.e_prim()
++            p, n = self.e_prim(), self.e_prim()
++            if not (_is_int(p) and _is_int(n)) or int(p) < 1 or int(n) < 1:
++                return ""
++            return s[int(p) - 1: int(p) - 1 + int(n)]
++        if tok == "(":
++            self.i += 1
++            v = self.e_or()
++            if self.i >= len(self.a):
++                raise ExprError(f"syntax error: expecting ')' after ‘{self.a[self.i - 1]}’")
++            if self.a[self.i] != ")":
++                raise ExprError(f"syntax error: expecting ')' instead of ‘{self.a[self.i]}’")
++            self.i += 1
++            return v
++        if tok == ")":
++            raise ExprError("syntax error: unexpected ')'")
++        self.i += 1
++        return tok
++
++
++class Command_expr(HoneyPotCommand):
++    """coreutils 9.1 expr: exit 0 for a non-null result, 1 for null or 0,
++    2 for an invalid expression."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        if args == ["--help"]:
++            self.write("Usage: expr EXPRESSION\n  or:  expr OPTION\n")
++            return
++        if args == ["--version"]:
++            self.write(version("expr", "Mike Parker, James Youngman, and Paul Eggert"))
++            return
++        if args and args[0] == "--":
++            args.pop(0)
++        if not args:
++            try_help(self, "expr", "missing operand", 2)
++            return
++        try:
++            value = Expr(args).run()
++        except ExprError as e:
++            self.errorWrite(f"expr: {e}\n")
++            self.exit_code = e.code
++            return
++        self.write(value + "\n")
++        self.exit_code = 1 if _null(value) else 0
++
++
++# ------------------------------------------------------------------ od
++_NAMED = ["nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "nl",
++          "vt", "ff", "cr", "so", "si", "dle", "dc1", "dc2", "dc3", "dc4", "nak",
++          "syn", "etb", "can", "em", "sub", "esc", "fs", "gs", "rs", "us", "sp"]
++_WIDTH = {("o", 1): 3, ("o", 2): 6, ("o", 4): 11, ("o", 8): 22,
++          ("x", 1): 2, ("x", 2): 4, ("x", 4): 8, ("x", 8): 16,
++          ("u", 1): 3, ("u", 2): 5, ("u", 4): 10, ("u", 8): 20,
++          ("d", 1): 4, ("d", 2): 6, ("d", 4): 11, ("d", 8): 20,
++          ("f", 4): 15, ("f", 8): 24, ("a", 1): 3, ("c", 1): 3}
++_SIZES = {"C": 1, "S": 2, "I": 4, "L": 8, "F": 4, "D": 8}
++
++
++class Command_od(InputCommand):
++    """coreutils 9.1 od: -A, -t (a c d o u x f, sizes, z), -b -c -d -o -s
++    -x -i -l, -j, -N, -v, -w."""
++
++    prog = "od"
++
++    def setup(self) -> bool:
++        args = list(self.args)
++        self.radix = "o"
++        self.specs: list[tuple[str, int, bool]] = []
++        self.skip = 0
++        self.limit: int | None = None
++        self.verbose = False
++        self.width = 16
++        self.names: list[str] = []
++        short = {"b": ("o", 1), "c": ("c", 1), "d": ("u", 2), "o": ("o", 2),
++                 "s": ("d", 2), "x": ("x", 2), "i": ("d", 4), "l": ("d", 8),
++                 "f": ("f", 4)}
++        while args:
++            a = args.pop(0)
++            if a == "--":
++                self.names += args
++                break
++            if not a.startswith("-") or a == "-":
++                self.names.append(a)
++                continue
++            if a.startswith("--"):
++                key, _, val = a[2:].partition("=")
++                need = {"address-radix": "A", "format": "t", "skip-bytes": "j",
++                        "read-bytes": "N", "width": "w"}
++                if key == "output-duplicates":
++                    self.verbose = True
++                    continue
++                if key == "version":
++                    self.write(version("od", "Jim Meyering"))
++                    return False
++                if key not in need:
++                    try_help(self, "od", f"unrecognized option '{a}'")
++                    return False
++                if not val and key != "width":
++                    if not args:
++                        try_help(self, "od", f"option '--{key}' requires an argument")
++                        return False
++                    val = args.pop(0)
++                if not self.option(need[key], val or "32"):
++                    return False
++                continue
++            i = 1
++            while i < len(a):
++                o = a[i]
++                if o in short:
++                    t, n = short[o]
++                    self.specs.append((t, n, False))
++                elif o == "v":
++                    self.verbose = True
++                elif o in "AtjNw":
++                    val = a[i + 1:]
++                    if not val and o != "w":
++                        if not args:
++                            try_help(self, "od", f"option requires an argument -- '{o}'")
++                            return False
++                        val = args.pop(0)
++                    if not self.option(o, val or "32"):
++                        return False
++                    break
++                else:
++                    try_help(self, "od", f"invalid option -- '{o}'")
++                    return False
++                i += 1
++        if not self.specs:
++            self.specs = [("o", 2, False)]
++        self.data = b""
++        return True
++
++    def option(self, o: str, val: str) -> bool:
++        if o == "A":
++            if val not in ("d", "o", "x", "n"):
++                self.errorWrite(f"od: invalid output address radix ‘{val}’; it must be one character from [doxn]\n")
++                self.exit_code = 1
++                return False
++            self.radix = val
++        elif o in "jNw":
++            m = re.fullmatch(r"(0x[0-9a-fA-F]+|0[0-7]*|\d+)([bkm]?)", val)
++            if not m:
++                self.errorWrite(f"od: invalid {'-j' if o == 'j' else '-N' if o == 'N' else '-w'} argument ‘{val}’\n")
++                self.exit_code = 1
++                return False
++            n = int(m.group(1), 0) * {"": 1, "b": 512, "k": 1024, "m": 1048576}[m.group(2)]
++            if o == "j":
++                self.skip = n
++            elif o == "N":
++                self.limit = n
++            else:
++                self.width = n or 16
++        elif o == "t":
++            s = val
++            while s:
++                t = s[0]
++                if t not in "acdfoux":
++                    self.errorWrite(f"od: invalid character '{t}' in type string ‘{val}’\n")
++                    self.exit_code = 1
++                    return False
++                s = s[1:]
++                size = 1 if t in "ac" else 4 if t == "f" else 4
++                if t not in "ac":
++                    m = re.match(r"(\d+|[CSILFD])", s)
++                    if m:
++                        g = m.group(1)
++                        size = _SIZES[g] if g in _SIZES else int(g)
++                        s = s[len(g):]
++                    if (t, size) not in _WIDTH:
++                        self.errorWrite(f"od: invalid type string ‘{val}’;\nthis system doesn't provide a {size}-byte {'floating point' if t == 'f' else 'integral'} type\n")
++                        self.exit_code = 1
++                        return False
++                z = s.startswith("z")
++                if z:
++                    s = s[1:]
++                self.specs.append((t, size, z))
++        return True
++
++    def operands(self) -> list[str]:
++        return self.names
++
++    def consume(self, data: bytes, name: str) -> None:
++        self.data += data
++
++    def field(self, t: str, size: int, chunk: bytes) -> str:
++        if t == "a":
++            c = chunk[0] & 0x7F
++            return _NAMED[c] if c <= 32 else "del" if c == 127 else chr(c)
++        if t == "c":
++            c = chunk[0]
++            esc = {0: "\\0", 7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r"}
++            if c in esc:
++                return esc[c]
++            return chr(c) if 32 <= c < 127 else f"{c:03o}"
++        if t == "f":
++            fmt = "<f" if size == 4 else "<d"
++            v = struct.unpack(fmt, chunk)[0]
++            for p in range(1, 18):
++                text = f"{v:.{p}g}"
++                if struct.unpack(fmt, struct.pack(fmt, float(text)))[0] == v or v != v:
++                    return text
++            return text
++        v = int.from_bytes(chunk, "little", signed=(t == "d"))
++        if t == "o":
++            return f"{v:0{_WIDTH[(t, size)]}o}"
++        if t == "x":
++            return f"{v:0{_WIDTH[(t, size)]}x}"
++        return str(v)
++
++    def finish(self) -> None:
++        if self.exit_code:
++            return
++        data = self.data[self.skip:]
++        if self.skip > len(self.data):
++            self.errorWrite("od: cannot skip past end of combined input\n")
++            self.exit_code = 1
++            return
++        if self.limit is not None:
++            data = data[: self.limit]
++        widths = {s: (_WIDTH[(s[0], s[1])] + 1) * (self.width // s[1]) for s in self.specs}
++        full = max(widths.values())
++        addr = {"o": "{:07o}", "d": "{:07d}", "x": "{:06x}", "n": ""}[self.radix]
++        out = []
++        prev = None
++        starred = False
++        for off in range(0, len(data), self.width):
++            block = data[off: off + self.width]
++            if not self.verbose and block == prev and len(block) == self.width:
++                if not starred:
++                    out.append("*\n")
++                    starred = True
++                continue
++            starred = False
++            prev = block
++            for n, spec in enumerate(self.specs):
++                t, size, z = spec
++                line = addr.format(off + self.skip) if n == 0 else " " * len(addr.format(0))
++                padded = block + b"\0" * (-len(block) % size)
++                fields = len(padded) // size
++                total = self.width // size
++                pad = full - widths[spec]
++                w = _WIDTH[(t, size)]
++                remaining = pad
++                for i in range(total, total - fields, -1):
++                    nxt = pad * (i - 1) // total
++                    adj = remaining - nxt + w
++                    idx = total - i
++                    line += " " + self.field(t, size, padded[idx * size:(idx + 1) * size]).rjust(adj)
++                    remaining = nxt
++                if z:
++                    used = len(line) - len(addr.format(0))
++                    line += " " * (full - used) + "  >" + "".join(
++                        chr(c) if 32 <= c < 127 else "." for c in block) + "<"
++                out.append(line + "\n")
++        if self.radix != "n":
++            out.append(addr.format(len(data) + self.skip) + "\n")
++        self.write("".join(out))
++
++
++# ------------------------------------------------------------------ cmp
++class Command_cmp(HoneyPotCommand):
++    """diffutils 3.8 cmp."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        silent = verbose = False
++        names: list[str] = []
++        while args:
++            a = args.pop(0)
++            if a in ("-s", "--quiet", "--silent"):
++                silent = True
++            elif a in ("-l", "--verbose"):
++                verbose = True
++            elif a == "--":
++                names += args
++                break
++            elif a.startswith("-") and a != "-":
++                if a == "--version":
++                    self.write("cmp (GNU diffutils) 3.8\n")
++                    return
++                self.errorWrite(f"cmp: invalid option -- '{a[1:2]}'\n" if not a.startswith("--") else f"cmp: unrecognized option '{a}'\n")
++                self.errorWrite("cmp: Try 'cmp --help' for more information.\n")
++                self.exit_code = 2
++                return
++            else:
++                names.append(a)
++        if not names:
++            self.errorWrite("cmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\n")
++            self.exit_code = 2
++            return
++        if len(names) == 1:
++            names.append("-")
++        if len(names) > 4:
++            self.errorWrite(f"cmp: extra operand '{names[4]}'\ncmp: Try 'cmp --help' for more information.\n")
++            self.exit_code = 2
++            return
++        a = read_file(self, "cmp", names[0])
++        b = read_file(self, "cmp", names[1]) if a is not None else None
++        if a is None or b is None:
++            self.exit_code = 2
++            return
++        n = min(len(a), len(b))
++        diffs = [i for i in range(n) if a[i] != b[i]]
++        if not verbose:
++            if diffs:
++                i = diffs[0]
++                if not silent:
++                    lang = str(self.environ.get("LC_ALL") or self.environ.get("LC_MESSAGES") or self.environ.get("LANG") or "C")
++                    word = "char" if lang in ("C", "POSIX") else "byte"
++                    self.write(f"{names[0]} {names[1]} differ: {word} {i + 1}, line {a[:i].count(10) + 1}\n")
++                self.exit_code = 1
++                return
++        else:
++            width = len(str(max(len(a), len(b))))
++            for i in diffs:
++                self.write(f"{i + 1:>{width}} {a[i]:3o} {b[i]:3o}\n")
++            if diffs:
++                self.exit_code = 1
++        if len(a) != len(b):
++            short, data = (names[0], a) if len(a) < len(b) else (names[1], b)
++            if not silent:
++                if not data:
++                    self.errorWrite(f"cmp: EOF on {short} which is empty\n")
++                elif verbose:
++                    self.errorWrite(f"cmp: EOF on {short} after byte {len(data)}\n")
++                elif data.endswith(b"\n"):
++                    self.errorWrite(f"cmp: EOF on {short} after byte {len(data)}, line {data.count(10)}\n")
++                else:
++                    self.errorWrite(f"cmp: EOF on {short} after byte {len(data)}, in line {data.count(10) + 1}\n")
++            self.exit_code = 1
++
++
++# ------------------------------------------------------------------ diff
++def _stamp(cmd: HoneyPotCommand, name: str) -> str:
++    if name == "-":
++        t = time.time()
++    else:
++        node = cmd.fs.getfile(cmd.fs.resolve_path(name, cmd.cwd))
++        t = float(node[fs.A_CTIME]) if node else time.time()
++    ns = int(round((t - int(t)) * 1e9)) % 1000000000
++    lt = time.localtime(int(t))
++    return time.strftime("%Y-%m-%d %H:%M:%S", lt) + f".{ns:09d} " + time.strftime("%z", lt)
++
++
++class Command_diff(HoneyPotCommand):
++    """diffutils 3.8 diff for two files: normal, -u/-U N, -q, -s. The
++    edit script comes from difflib, which can split an ambiguous change
++    differently from GNU diff's algorithm."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        unified: int | None = None
++        brief = same = False
++        names: list[str] = []
++        while args:
++            a = args.pop(0)
++            if a == "--":
++                names += args
++                break
++            if a in ("-u", "--unified"):
++                unified = 3
++            elif a == "-U" and args:
++                unified = int(args.pop(0)) if args[0].isdigit() else 3
++            elif re.fullmatch(r"-U\d+|--unified=\d+", a):
++                unified = int(re.sub(r"\D", "", a))
++            elif a in ("-q", "--brief"):
++                brief = True
++            elif a in ("-s", "--report-identical-files"):
++                same = True
++            elif a in ("-N", "-a", "--text", "-w", "-b", "-B", "-i", "-r", "--recursive"):
++                pass
++            elif a == "--version":
++                self.write("diff (GNU diffutils) 3.8\n")
++                return
++            elif a.startswith("-") and a != "-":
++                self.errorWrite(f"diff: invalid option -- '{a[1:2]}'\n" if not a.startswith("--") else f"diff: unrecognized option '{a}'\n")
++                self.errorWrite("diff: Try 'diff --help' for more information.\n")
++                self.exit_code = 2
++                return
++            else:
++                names.append(a)
++        if len(names) < 2:
++            after = f"'{names[-1]}'" if names else "'diff'"
++            self.errorWrite(f"diff: missing operand after {after}\ndiff: Try 'diff --help' for more information.\n")
++            self.exit_code = 2
++            return
++        if len(names) > 2:
++            self.errorWrite(f"diff: extra operand '{names[2]}'\ndiff: Try 'diff --help' for more information.\n")
++            self.exit_code = 2
++            return
++        paths = [self.fs.resolve_path(n, self.cwd) for n in names]
++        for i in (0, 1):
++            if names[i] != "-" and self.fs.isdir(paths[i]) and not self.fs.isdir(paths[1 - i]):
++                names[i] = posixpath.join(names[i], posixpath.basename(names[1 - i]))
++        a = read_file(self, "diff", names[0])
++        if a is None:
++            self.exit_code = 2
++            return
++        b = read_file(self, "diff", names[1])
++        if b is None:
++            self.exit_code = 2
++            return
++        if a == b:
++            if same:
++                self.write(f"Files {names[0]} and {names[1]} are identical\n")
++            return
++        self.exit_code = 1
++        if brief:
++            self.write(f"Files {names[0]} and {names[1]} differ\n")
++            return
++        if b"\0" in a[:4096] or b"\0" in b[:4096]:
++            self.write(f"Binary files {names[0]} and {names[1]} differ\n")
++            return
++        la = a.decode("utf-8", "surrogateescape").splitlines(keepends=True)
++        lb = b.decode("utf-8", "surrogateescape").splitlines(keepends=True)
++        out: list[str] = []
++
++        def line(prefix: str, text: str) -> None:
++            out.append(prefix + text)
++            if not text.endswith("\n"):
++                out.append("\n\\ No newline at end of file\n")
++
++        sm = difflib.SequenceMatcher(None, la, lb, autojunk=False)
++        if unified is not None:
++            out.append(f"--- {names[0]}\t{_stamp(self, names[0])}\n")
++            out.append(f"+++ {names[1]}\t{_stamp(self, names[1])}\n")
++            for group in sm.get_grouped_opcodes(unified):
++                i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
++                out.append(f"@@ -{_urange(i1, i2)} +{_urange(j1, j2)} @@\n")
++                for tag, a1, a2, b1, b2 in group:
++                    if tag == "equal":
++                        for t in la[a1:a2]:
++                            line(" ", t)
++                        continue
++                    for t in la[a1:a2]:
++                        line("-", t)
++                    for t in lb[b1:b2]:
++                        line("+", t)
++        else:
++            for tag, a1, a2, b1, b2 in sm.get_opcodes():
++                if tag == "equal":
++                    continue
++                ra = _nrange(a1, a2) if tag != "insert" else str(a1)
++                rb = _nrange(b1, b2) if tag != "delete" else str(b1)
++                out.append(f"{ra}{ {'replace': 'c', 'delete': 'd', 'insert': 'a'}[tag] }{rb}\n")
++                for t in la[a1:a2]:
++                    line("< ", t)
++                if tag == "replace":
++                    out.append("---\n")
++                for t in lb[b1:b2]:
++                    line("> ", t)
++        self.write("".join(out))
++
++
++def _nrange(start: int, end: int) -> str:
++    return str(start + 1) if end - start == 1 else f"{start + 1},{end}"
++
++
++def _urange(start: int, end: int) -> str:
++    n = end - start
++    first = start + 1 if n else start
++    return str(first) if n == 1 else f"{first},{n}"
++
++
++# ------------------------------------------------------------------ more
++class Command_more(HoneyPotCommand):
++    """util-linux 2.38.1 more. Its output is shown whole: to a pipe or file
++    more is cat with a header per file, and on a terminal the text the
++    emulation shows is short enough not to page."""
++
++    def call(self) -> None:
++        names = [a for a in self.args if not a.startswith(("-", "+")) or a == "-"]
++        if not names:
++            if self.input_data is not None:
++                self.writeBytes(self.input_data)
++                return
++            self.errorWrite("more: bad usage\nTry 'more --help' for more information.\n")
++            self.exit_code = 1
++            return
++        from cowrie.shell.pipe import TERMINAL_STDOUT
++
++        target = getattr(self.pp, "targets", {}).get(1, TERMINAL_STDOUT)
++        many = len(names) > 1 or not has_tty(self) or target != TERMINAL_STDOUT
++        for name in names:
++            path = self.fs.resolve_path(name, self.cwd)
++            if self.fs.exists(path) and self.fs.isdir(path):
++                self.errorWrite(f"\n*** {name}: directory ***\n\n")
++                continue
++            try:
++                data = self.fs.file_contents(path)
++            except fs.ReadDenied:
++                self.errorWrite(f"more: cannot open {name}: Permission denied\n")
++                continue
++            except Exception:
++                self.errorWrite(f"more: cannot open {name}: No such file or directory\n")
++                continue
++            if many:
++                self.write(f"::::::::::::::\n{name}\n::::::::::::::\n")
++            self.writeBytes(data)
++
++
++# ------------------------------------------------------------------ whereis
++BIN_DIRS = [
++    "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/lib/x86_64-linux-gnu",
++    "/usr/lib/x86_64-linux-gnu", "/usr/local/lib/x86_64-linux-gnu", "/usr/lib",
++    "/usr/lib32", "/usr/lib64", "/etc", "/usr/etc", "/lib", "/lib32", "/lib64",
++    "/usr/games", "/usr/local/bin", "/usr/local/sbin", "/usr/local/etc",
++    "/usr/local/lib", "/usr/local/games", "/usr/include", "/usr/local",
++    "/usr/libexec", "/usr/share",
++]
++MAN_DIRS = ["/usr/man", "/usr/share/man", "/usr/share/info"]
++SRC_DIRS = ["/usr/src"]
++
++
++class Command_whereis(HoneyPotCommand):
++    """util-linux 2.38.1 whereis: binaries (exact names), manual pages
++    (name.section[.gz]) and sources; a directory reached twice through a
++    symlink (/bin is usr/bin on Debian 12) is searched once."""
++
++    def call(self) -> None:
++        want = set()
++        names = []
++        for a in self.args:
++            if a in ("-b", "-m", "-s"):
++                want.add(a[1])
++            elif a.startswith("-") and a not in ("-u",):
++                self.errorWrite(f"whereis: bad usage\nTry 'whereis --help' for more information.\n")
++                self.exit_code = 1
++                return
++            else:
++                names.append(a)
++        if not names:
++            self.errorWrite("whereis: not enough arguments\nTry 'whereis --help' for more information.\n")
++            self.exit_code = 1
++            return
++        want = want or {"b", "m", "s"}
++        bins = self.dirs(BIN_DIRS + str(self.environ.get("PATH", "")).split(":"), False)
++        mans = self.dirs(MAN_DIRS, True)
++        srcs = self.dirs(SRC_DIRS, True)
++        for name in names:
++            base = posixpath.basename(name)
++            found: list[str] = []
++            if "b" in want:
++                found += [posixpath.join(d, base) for d in bins if base in self.entries(d)]
++            if "m" in want:
++                for d in mans:
++                    found += [posixpath.join(d, e) for e in sorted(self.entries(d))
++                              if re.fullmatch(re.escape(base) + r"\.[^.]+(\.gz|\.bz2|\.xz|\.Z)?", e)]
++            if "s" in want:
++                found += [posixpath.join(d, base) for d in srcs if base in self.entries(d)]
++            self.write(f"{base}:" + "".join(" " + f for f in found) + "\n")
++
++    def entries(self, d: str) -> list[str]:
++        try:
++            return [e[fs.A_NAME] for e in self.fs.get_path(d)]
++        except Exception:
++            return []
++
++    def dirs(self, roots: list[str], subdirs: bool) -> list[str]:
++        out: list[str] = []
++        seen: set[int] = set()
++        for r in roots:
++            if not r or not self.fs.exists(r) or not self.fs.isdir(r):
++                continue
++            cands = [r]
++            if subdirs:
++                cands = [posixpath.join(r, e) for e in self.entries(r)
++                         if self.fs.isdir(posixpath.join(r, e))]
++            for c in cands:
++                node = self.fs.getfile(c)
++                if node is None or id(node) in seen:
++                    continue
++                seen.add(id(node))
++                out.append(c)
++        return out
++
++
++# ------------------------------------------------------------------ ldd
++LIB = "/lib/x86_64-linux-gnu"
++LDD_LIBS = {
++    "ls": ["libselinux.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "dir": ["libselinux.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "vdir": ["libselinux.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "cp": ["libselinux.so.1", "libacl.so.1", "libattr.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "mv": ["libselinux.so.1", "libacl.so.1", "libattr.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "bash": ["libtinfo.so.6", "libc.so.6"],
++    "rbash": ["libtinfo.so.6", "libc.so.6"],
++    "id": ["libselinux.so.1", "libc.so.6", "libpcre2-8.so.0"],
++    "sudo": ["libaudit.so.1", "libselinux.so.1", "libc.so.6", "libcap-ng.so.0", "libpcre2-8.so.0"],
++    "openssl": ["libssl.so.3", "libcrypto.so.3", "libc.so.6"],
++    "ps": ["libproc2.so.0", "libc.so.6", "libsystemd.so.0", "libcap.so.2", "libgcrypt.so.20",
++           "liblzma.so.5", "libzstd.so.1", "liblz4.so.1", "libgpg-error.so.0"],
++}
++
++
++class Command_ldd(HoneyPotCommand):
++    """glibc 2.36 ldd. The libraries listed for a program are its Debian 12
++    NEEDED set for the common ones and libc alone for the rest; the load
++    addresses change on every run, as ASLR makes them."""
++
++    def call(self) -> None:
++        names = [a for a in self.args if not a.startswith("-")]
++        if "--version" in self.args:
++            self.write("ldd (Debian GLIBC 2.36-9+deb12u9) 2.36\nCopyright (C) 2022 Free Software Foundation, Inc.\n"
++                       "This is free software; see the source for copying conditions.  There is NO\n"
++                       "warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n"
++                       "Written by Roland McGrath and Ulrich Drepper.\n")
++            return
++        if not names:
++            self.errorWrite("ldd: missing file arguments\nTry `ldd --help' for more information.\n")
++            self.exit_code = 1
++            return
++        from cowrie.shell.protocol import installed_program
++
++        for name in names:
++            if len(names) > 1:
++                self.write(f"{name}:\n")
++            path = self.fs.resolve_path(name, self.cwd)
++            if not self.fs.exists(path):
++                self.errorWrite(f"ldd: {name}: No such file or directory\n")
++                self.exit_code = 1
++                continue
++            if self.fs.isdir(path):
++                self.errorWrite(f"ldd: {name}: not regular file\n")
++                self.exit_code = 1
++                continue
++            node = self.fs.getfile(path)
++            real = path
++            if not installed_program(self.fs, path):
++                try:
++                    head = self.fs.file_contents(path)[:4]
++                except Exception:
++                    head = b""
++                if head != b"\x7fELF":
++                    self.write("\tnot a dynamic executable\n")
++                    self.exit_code = 1
++                    continue
++            del node, real
++            libs = LDD_LIBS.get(posixpath.basename(path), ["libc.so.6"])
++            base = 0x7F0000000000 + random.randrange(0x100000, 0xF000000) * 0x1000
++            self.write(f"\tlinux-vdso.so.1 (0x{0x7FFC00000000 + random.randrange(0, 0x3FFFFF) * 0x1000:016x})\n")
++            for i, lib in enumerate(libs):
++                self.write(f"\t{lib} => {LIB}/{lib} (0x{base - i * 0x200000 - random.randrange(0, 0x40) * 0x1000:016x})\n")
++            self.write(f"\t/lib64/ld-linux-x86-64.so.2 (0x{base + 0x40000 + random.randrange(0, 0x40) * 0x1000:016x})\n")
++
++
++# ------------------------------------------------------------------ stty
++STTY_CHARS = ("intr = ^C; quit = ^\\; erase = ^?; kill = ^U; eof = ^D; eol = <undef>; "
++              "eol2 = <undef>; swtch = <undef>; start = ^Q; stop = ^S; susp = ^Z; rprnt = ^R; "
++              "werase = ^W; lnext = ^V; discard = ^O; min = 1; time = 0;")
++STTY_FLAGS = [
++    "-parenb -parodd -cmspar cs8 -hupcl -cstopb cread -clocal -crtscts",
++    "-ignbrk -brkint -ignpar -parmrk -inpck -istrip -inlcr -igncr icrnl ixon -ixoff "
++    "-iuclc -ixany -imaxbel iutf8",
++    "opost -olcuc -ocrnl onlcr -onocr -onlret -ofill -ofdel nl0 cr0 tab0 bs0 vt0 ff0",
++    "isig icanon iexten echo echoe echok -echonl -noflsh -xcase -tostop -echoprt "
++    "echoctl echoke -flusho -extproc",
++]
++
++
++def wrapf(items: list[str], cols: int, sep_items: bool = False) -> str:
++    """coreutils stty.c wrapf(): items joined by spaces, a new line when
++    the next one would not fit before column max_col."""
++    out = ""
++    col = 0
++    for it in items:
++        if col > 0:
++            if cols - col <= len(it):
++                out += "\n"
++                col = 0
++            else:
++                out += " "
++                col += 1
++        out += it
++        col += len(it)
++    return out + "\n"
++
++
++class Command_stty(HoneyPotCommand):
++    """coreutils 9.1 stty for an sshd pty (38400 baud, iutf8 from the
++    client): -a, -g, size, and settings, which are accepted silently."""
++
++    def call(self) -> None:
++        if not has_tty(self) or self.input_data is not None:
++            self.errorWrite("stty: 'standard input': Inappropriate ioctl for device\n")
++            self.exit_code = 1
++            return
++        rows, cols = window(self)
++        args = list(self.args)
++        if args in (["size"],):
++            self.write(f"{rows} {cols}\n")
++        elif args in (["-a"], ["--all"]):
++            first = ["speed 38400 baud;", f"rows {rows};", f"columns {cols};", "line = 0;"]
++            chars = [c + ";" for c in STTY_CHARS.rstrip(";").split("; ")]
++            text = wrapf(first, cols) + wrapf(chars, cols)
++            for flags in STTY_FLAGS:
++                text += wrapf(flags.split(), cols)
++            self.write(text)
++        elif args in (["-g"], ["--save"]):
++            self.write("4500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:"
++                       + ":".join(["0"] * 17) + "\n")
++        elif args == ["speed"]:
++            self.write("38400\n")
++        elif not args:
++            self.write("speed 38400 baud; line = 0;\n-brkint -imaxbel iutf8\n")
++        elif args == ["--version"]:
++            self.write(version("stty", "David MacKenzie"))
++
++
++# ------------------------------------------------------------------ vmstat
++def meminfo(cmd: HoneyPotCommand) -> dict[str, int]:
++    stats: dict[str, int] = {}
++    try:
++        text = cmd.fs.file_contents("/proc/meminfo").decode()
++    except Exception:
++        return stats
++    for line in text.splitlines():
++        key, _, rest = line.partition(":")
++        try:
++            stats[key.strip()] = int(rest.split()[0])
++        except (IndexError, ValueError):
++            pass
++    return stats
++
++
++class CpuStat:
++    """/proc/stat counters for a 2-CPU guest that has been mostly idle since
++    boot, scaled by the uptime so later runs show larger totals."""
++
++    HZ = 100
++
++    def __init__(self, cmd: HoneyPotCommand) -> None:
++        up = float(cmd.protocol.uptime())
++        self.boot = int(time.time() - up)
++        ticks = int(up * self.HZ * 2)
++        self.us = ticks * 9 // 1000
++        self.sy = ticks * 4 // 1000
++        self.wa = ticks * 1 // 1000
++        self.irq = 0
++        self.si = ticks * 1 // 2000
++        self.st = ticks * 1 // 1000
++        self.id = ticks - self.us - self.sy - self.wa - self.si - self.st
++        self.intr = int(up * 182)
++        self.ctxt = int(up * 331)
++        self.forks = int(up * 0.7) + 2100
++        self.pgin = 1043216 + int(up * 1.6)
++        self.pgout = 3307744 + int(up * 9.2)
++
++
++class Command_vmstat(HoneyPotCommand):
++    """procps-ng 4.0.2 vmstat: the averages since boot, then one line per
++    DELAY seconds; -a, -s, -f, -n, -w, -t, -y, -S, -V."""
++
++    def start(self) -> None:
++        args = list(self.args)
++        self.a = self.w = self.t = self.y = False
++        self.unit = 1024
++        self.unit_name = "K"
++        mode = "vm"
++        nums: list[str] = []
++        while args:
++            o = args.pop(0)
++            if o.startswith("--"):
++                long = {"--active": "a", "--forks": "f", "--one-header": "n", "--stats": "s",
++                        "--wide": "w", "--timestamp": "t", "--no-first": "y", "--version": "V",
++                        "--help": "h", "--disk": "d", "--disk-sum": "D", "--slabs": "m"}
++                if o not in long:
++                    self.usage()
++                    return
++                o = "-" + long[o]
++            if o.startswith("-") and len(o) > 1 and not o[1:].isdigit():
++                for i, c in enumerate(o[1:]):
++                    if c == "a":
++                        self.a = True
++                    elif c in "fs":
++                        mode = c
++                    elif c == "n":
++                        pass
++                    elif c == "w":
++                        self.w = True
++                    elif c == "t":
++                        self.t = True
++                    elif c == "y":
++                        self.y = True
++                    elif c == "V":
++                        self.write("vmstat from procps-ng 4.0.2\n")
++                        self.exit()
++                        return
++                    elif c == "h":
++                        self.usage(out=True)
++                        return
++                    elif c == "S":
++                        val = o[i + 2:] or (args.pop(0) if args else "")
++                        units = {"k": (1000, "k"), "K": (1024, "K"), "m": (1000000, "m"),
++                                 "M": (1048576, "M"), "b": (1, "b"), "B": (1, "B")}
++                        if val[:1] not in units:
++                            self.errorWrite("vmstat: -S requires k, K, m or M (default is KiB)\n")
++                            self.exit(1)
++                            return
++                        self.unit, self.unit_name = units[val[:1]]
++                        break
++                    elif c in "dDm":
++                        mode = "vm"
++                    else:
++                        self.usage()
++                        return
++                continue
++            nums.append(o)
++        if mode == "s":
++            self.stats()
++            self.exit()
++            return
++        if mode == "f":
++            self.write(f"{CpuStat(self).forks:13d} forks\n")
++            self.exit()
++            return
++        try:
++            delay = int(nums[0]) if nums else 0
++            self.count = int(nums[1]) if len(nums) > 1 else (0 if nums else 1)
++        except ValueError:
++            self.errorWrite(f"vmstat: failed to parse argument: '{nums[0] if not nums[0].isdigit() else nums[1]}'\n")
++            self.exit(1)
++            return
++        if len(nums) > 2:
++            self.usage()
++            return
++        self.delay = delay
++        rows, _cols = window(self)
++        self.height = max(rows - 3, 22) if has_tty(self) else 22
++        self.header()
++        self.done = 0
++        if not self.y:
++            self.line(first=True)
++            self.done = 1
++        else:
++            self.count = self.count + 1 if self.count else 0
++        if delay <= 0 or (self.count and self.done >= self.count):
++            self.exit()
++            return
++        self.callLater(delay, self.tick)
++
++    def tick(self) -> None:
++        if self.done and self.done % self.height == 0:
++            self.header()
++        self.line(first=False)
++        self.done += 1
++        if self.count and self.done >= self.count:
++            self.exit()
++            return
++        self.callLater(self.delay, self.tick)
++
++    def usage(self, out: bool = False) -> None:
++        text = (
++            "\nUsage:\n vmstat [options] [delay [count]]\n\nOptions:\n"
++            " -a, --active           active/inactive memory\n"
++            " -f, --forks            number of forks since boot\n"
++            " -m, --slabs            slabinfo\n"
++            " -n, --one-header       do not redisplay header\n"
++            " -s, --stats            event counter statistics\n"
++            " -d, --disk             disk statistics\n"
++            " -D, --disk-sum         summarize disk statistics\n"
++            " -p, --partition <dev>  partition specific statistics\n"
++            " -S, --unit <char>      define display unit\n"
++            " -w, --wide             wide output\n"
++            " -t, --timestamp        show timestamp\n"
++            " -y, --no-first         skips first line of output\n\n"
++            " -h, --help     display this help and exit\n"
++            " -V, --version  output version information and exit\n\n"
++            "For more details see vmstat(8).\n"
++        )
++        if out:
++            self.write(text)
++            self.exit()
++        else:
++            self.errorWrite(text)
++            self.exit(1)
++
++    def conv(self, kib: int) -> int:
++        return int(kib * 1024 / self.unit)
++
++    def header(self) -> None:
++        if self.w:
++            h = "--procs-- -----------------------memory---------------------- ---swap-- -----io---- -system-- ----------cpu----------"
++            f = "%4s %4s %12s %12s %12s %12s %4s %4s %5s %5s %4s %4s %3s %3s %3s %3s %3s"
++        else:
++            h = "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----"
++            f = "%2s %2s %6s %6s %6s %6s %4s %4s %5s %5s %4s %4s %2s %2s %2s %2s %2s"
++        names = ("r", "b", "swpd", "free", "inact" if self.a else "buff",
++                 "active" if self.a else "cache", "si", "so", "bi", "bo", "in", "cs",
++                 "us", "sy", "id", "wa", "st")
++        line2 = f % names
++        if self.t:
++            h += " -----timestamp-----"
++            tz = time.strftime("%Z")
++            line2 += " " + tz.rjust(len(" -----timestamp-----") - 1)
++        self.write(h + "\n" + line2 + "\n")
++
++    def line(self, first: bool) -> None:
++        m = meminfo(self)
++        free = m.get("MemFree", 0)
++        if not first:
++            free += random.randint(-600, 600)
++        cache = m.get("Cached", 0) + m.get("SReclaimable", 0)
++        mem = (self.conv(m.get("SwapTotal", 0) - m.get("SwapFree", 0)), self.conv(free),
++               self.conv(m.get("Inactive", 0) if self.a else m.get("Buffers", 0)),
++               self.conv(m.get("Active", 0) if self.a else cache))
++        if first:
++            c = CpuStat(self)
++            div = c.us + c.sy + c.irq + c.si + c.id + c.wa + c.st
++            half = div // 2
++            hz = CpuStat.HZ
++            io = ((c.pgin * hz + half) // div, (c.pgout * hz + half) // div)
++            sysv = ((c.intr * hz + half) // div, (c.ctxt * hz + half) // div)
++            cpu = [(100 * v + half) // div for v in (c.us, c.sy + c.irq + c.si, c.id, c.wa, c.st)]
++        else:
++            io = (0, random.choice([0, 0, 0, 4, 8, 12, 16, 28]))
++            sysv = (random.randint(90, 190), random.randint(150, 320))
++            us, sy = random.choice([0, 0, 0, 1]), random.choice([0, 0, 1])
++            cpu = [us, sy, 100 - us - sy, 0, 0]
++        if self.w:
++            fmt = "%4d %4d %12d %12d %12d %12d %4d %4d %5d %5d %4d %4d %3d %3d %3d %3d %3d"
++        else:
++            fmt = "%2d %2d %6d %6d %6d %6d %4d %4d %5d %5d %4d %4d %2d %2d %2d %2d %2d"
++        text = fmt % (1 if first else random.choice([1, 1, 0, 2]), 0, *mem, 0, 0, *io, *sysv, *cpu)
++        if self.t:
++            text += " " + time.strftime("%Y-%m-%d %H:%M:%S")
++        self.write(text + "\n")
++
++    def stats(self) -> None:
++        m = meminfo(self)
++        c = CpuStat(self)
++        avail = m.get("MemAvailable", m.get("MemFree", 0))
++        used = m.get("MemTotal", 0) - avail
++        cache = m.get("Cached", 0) + m.get("SReclaimable", 0)
++        u = self.unit_name
++        rows = [
++            (self.conv(m.get("MemTotal", 0)), f"{u} total memory"),
++            (self.conv(used), f"{u} used memory"),
++            (self.conv(m.get("Active", 0)), f"{u} active memory"),
++            (self.conv(m.get("Inactive", 0)), f"{u} inactive memory"),
++            (self.conv(m.get("MemFree", 0)), f"{u} free memory"),
++            (self.conv(m.get("Buffers", 0)), f"{u} buffer memory"),
++            (self.conv(cache), f"{u} swap cache"),
++            (self.conv(m.get("SwapTotal", 0)), f"{u} total swap"),
++            (self.conv(m.get("SwapTotal", 0) - m.get("SwapFree", 0)), f"{u} used swap"),
++            (self.conv(m.get("SwapFree", 0)), f"{u} free swap"),
++            (c.us, "non-nice user cpu ticks"), (0, "nice user cpu ticks"),
++            (c.sy, "system cpu ticks"), (c.id, "idle cpu ticks"),
++            (c.wa, "IO-wait cpu ticks"), (c.irq, "IRQ cpu ticks"),
++            (c.si, "softirq cpu ticks"), (c.st, "stolen cpu ticks"),
++            (0, "non-nice guest cpu ticks"), (0, "nice guest cpu ticks"),
++            (c.pgin, "K paged in"), (c.pgout, "K paged out"),
++            (0, "pages swapped in"), (0, "pages swapped out"),
++            (c.intr, "interrupts"), (c.ctxt, "CPU context switches"),
++            (c.boot, "boot time"), (c.forks, "forks"),
++        ]
++        self.write("".join(f"{v:13d} {label}\n" for v, label in rows))
++
++
++# ------------------------------------------------------------------ sysctl
++def sysctl_table(cmd: HoneyPotCommand) -> dict[str, str]:
++    from cowrie.commands.uname import kernel_build_string, kernel_version
++
++    table = {
++        "fs.file-max": "9223372036854775807",
++        "fs.file-nr": "1120\t0\t9223372036854775807",
++        "fs.inotify.max_user_watches": "31503",
++        "fs.protected_fifos": "1",
++        "fs.protected_hardlinks": "1",
++        "fs.protected_regular": "2",
++        "fs.protected_symlinks": "1",
++        "fs.suid_dumpable": "0",
++        "kernel.core_pattern": "core",
++        "kernel.ctrl-alt-del": "0",
++        "kernel.dmesg_restrict": "1",
++        "kernel.domainname": "(none)",
++        "kernel.hostname": cmd.protocol.hostname,
++        "kernel.kptr_restrict": "0",
++        "kernel.modules_disabled": "0",
++        "kernel.ngroups_max": "65536",
++        "kernel.osrelease": kernel_version(),
++        "kernel.ostype": "Linux",
++        "kernel.panic": "0",
++        "kernel.perf_event_paranoid": "3",
++        "kernel.pid_max": "4194304",
++        "kernel.printk": "4\t4\t1\t7",
++        "kernel.random.entropy_avail": "256",
++        "kernel.random.poolsize": "256",
++        "kernel.randomize_va_space": "2",
++        "kernel.shmall": "18446744073692774399",
++        "kernel.shmmax": "18446744073692774399",
++        "kernel.shmmni": "4096",
++        "kernel.sysrq": "438",
++        "kernel.threads-max": "31359",
++        "kernel.unprivileged_bpf_disabled": "2",
++        "kernel.unprivileged_userns_clone": "1",
++        "kernel.version": kernel_build_string(),
++        "kernel.yama.ptrace_scope": "0",
++        "net.core.somaxconn": "4096",
++        "net.ipv4.conf.all.forwarding": "0",
++        "net.ipv4.conf.all.rp_filter": "0",
++        "net.ipv4.icmp_echo_ignore_all": "0",
++        "net.ipv4.ip_default_ttl": "64",
++        "net.ipv4.ip_forward": "0",
++        "net.ipv4.ip_local_port_range": "32768\t60999",
++        "net.ipv4.tcp_fin_timeout": "60",
++        "net.ipv4.tcp_keepalive_time": "7200",
++        "net.ipv4.tcp_max_syn_backlog": "512",
++        "net.ipv4.tcp_syncookies": "1",
++        "net.ipv6.conf.all.disable_ipv6": "0",
++        "net.ipv6.conf.all.forwarding": "0",
++        "vm.dirty_background_ratio": "10",
++        "vm.dirty_ratio": "20",
++        "vm.max_map_count": "65530",
++        "vm.min_free_kbytes": "67584",
++        "vm.overcommit_memory": "0",
++        "vm.overcommit_ratio": "50",
++        "vm.swappiness": "60",
++        "vm.vfs_cache_pressure": "100",
++    }
++    table.update(getattr(cmd.protocol, "sysctl_changes", {}))
++    return table
++
++
++class Command_sysctl(HoneyPotCommand):
++    """procps-ng 4.0.2 sysctl: read keys (-n, -N, -e, -q, -a over the keys
++    the emulation knows), -w as root keeps the value for the session."""
++
++    def call(self) -> None:
++        args = list(self.args)
++        values = names = ignore = quiet = listall = write = False
++        keys: list[str] = []
++        while args:
++            a = args.pop(0)
++            if a in ("-n", "--values"):
++                values = True
++            elif a in ("-N", "--names"):
++                names = True
++            elif a in ("-e", "--ignore"):
++                ignore = True
++            elif a in ("-q", "--quiet"):
++                quiet = True
++            elif a in ("-a", "-A", "-X", "--all"):
++                listall = True
++            elif a in ("-w", "--write"):
++                write = True
++            elif a in ("-o", "-x", "-b", "--binary"):
++                pass
++            elif a in ("-p", "--load", "--system", "-f") or a.startswith("--load="):
++                return
++            elif a in ("-V", "--version"):
++                self.write("sysctl from procps-ng 4.0.2\n")
++                return
++            elif a.startswith("-") and len(a) > 1:
++                self.usage()
++                return
++            else:
++                keys.append(a)
++        table = sysctl_table(self)
++        if listall:
++            for k in sorted(table):
++                self.show(k, table[k], values, names)
++            return
++        if not keys:
++            self.usage()
++            return
++        for key in keys:
++            if "=" in key:
++                k, _, v = key.partition("=")
++                k = k.replace("/", ".")
++                if not write and k:
++                    write = True
++                if k not in table:
++                    if not ignore:
++                        self.errorWrite(f"sysctl: cannot stat /proc/sys/{k.replace('.', '/')}: No such file or directory\n")
++                        self.exit_code = 1
++                    continue
++                if int(self.user.get("uid", 0)) != 0:
++                    self.errorWrite(f"sysctl: permission denied on key \"{k}\"\n")
++                    self.exit_code = 1
++                    continue
++                changes = getattr(self.protocol, "sysctl_changes", {})
++                changes[k] = v.strip()
++                self.protocol.sysctl_changes = changes
++                if not quiet:
++                    self.show(k, v.strip(), values, names)
++                continue
++            k = key.replace("/", ".")
++            if write:
++                self.errorWrite(f"sysctl: \"{k}\" must be of the form name=value\n")
++                self.exit_code = 1
++                continue
++            if k not in table:
++                if not ignore:
++                    self.errorWrite(f"sysctl: cannot stat /proc/sys/{k.replace('.', '/')}: No such file or directory\n")
++                    self.exit_code = 1
++                continue
++            self.show(k, table[k], values, names)
++
++    def show(self, k: str, v: str, values: bool, names: bool) -> None:
++        if names:
++            self.write(k + "\n")
++        elif values:
++            self.write(v + "\n")
++        else:
++            self.write(f"{k} = {v}\n")
++
++    def usage(self) -> None:
++        self.errorWrite(
++            "\nUsage:\n sysctl [options] [variable[=value] ...]\n\nOptions:\n"
++            "  -a, --all            display all variables\n"
++            "  -A                   alias of -a\n"
++            "  -X                   alias of -a\n"
++            "      --deprecated     include deprecated parameters to listing\n"
++            "      --dry-run        Print the key and values but do not write\n"
++            "  -b, --binary         print value without new line\n"
++            "  -e, --ignore         ignore unknown variables errors\n"
++            "  -N, --names          print variable names without values\n"
++            "  -n, --values         print only values of the given variable(s)\n"
++            "  -p, --load[=<file>]  read values from file\n"
++            "  -f                   alias of -p\n"
++            "      --system         read values from all system directories\n"
++            "  -r, --pattern <expression>\n"
++            "                       select setting that match expression\n"
++            "  -q, --quiet          do not echo variable set\n"
++            "  -w, --write          enable writing a value to variable\n"
++            "  -o                   does nothing\n"
++            "  -x                   does nothing\n"
++            "  -d                   alias of -h\n\n"
++            " -h, --help     display this help and exit\n"
++            " -V, --version  output version information and exit\n\n"
++            "For more details see sysctl(8).\n"
++        )
++        self.exit_code = 1
++
++
++for _name, _cls in (("mktemp", Command_mktemp), ("timeout", Command_timeout),
++                    ("nice", Command_nice), ("tac", Command_tac), ("expr", Command_expr),
++                    ("od", Command_od), ("cmp", Command_cmp), ("diff", Command_diff),
++                    ("more", Command_more), ("whereis", Command_whereis),
++                    ("ldd", Command_ldd), ("stty", Command_stty), ("vmstat", Command_vmstat)):
++    register(_name, _cls)
++register("sysctl", Command_sysctl, sbin=True)
+diff --git a/src/cowrie/commands/dpkg.py b/src/cowrie/commands/dpkg.py
+new file mode 100644
+index 00000000..d7b28ebf
+--- /dev/null
++++ b/src/cowrie/commands/dpkg.py
+@@ -0,0 +1,328 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""dpkg and dpkg-query from dpkg 1.21.22 (Debian 12), reading the emulated
++/var/lib/dpkg/status (honeyfs, built from the Debian 12.8 package database).
++
++Upstream cowrie had no dpkg: its file exists, so bash answered "cannot
++execute binary file: Exec format error". Implemented: -l/--list, -s/--status,
++-W/--show with -f/--showformat, --get-selections, --print-architecture,
++--version, and the superuser / archive errors of -i, -r, -P. The layouts
++follow dpkg's src/query/main.c (list_format_init: on a pipe each column is
++as wide as its widest value) and were checked against dpkg 1.22.6 run on the
++same status file with --admindir. Not emulated: -L (file lists), the pager
++dpkg starts for -l on a terminal.
++"""
++
++from __future__ import annotations
++
++import fnmatch
++import re
++from typing import Any
++
++from cowrie.shell import fs
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++STATUS = "/var/lib/dpkg/status"
++RELATIONS = ("Depends", "Pre-Depends", "Recommends", "Suggests", "Breaks",
++             "Conflicts", "Replaces", "Provides", "Enhances")
++VERSION_TEXT = ("Debian 'dpkg' package management program version 1.21.22 (amd64).\n"
++                "This is free software; see the GNU General Public License version 2 or\n"
++                "later for copying conditions. There is NO warranty.\n")
++NO_ACTION = ("dpkg: error: need an action option\n\n"
++             "Type dpkg --help for help about installing and deinstalling packages [*];\n"
++             "Use 'apt' or 'aptitude' for user-friendly package management;\n"
++             "Type dpkg -Dhelp for a list of dpkg debug flag values;\n"
++             "Type dpkg --force-help for a list of forcing options;\n"
++             "Type dpkg-deb --help for help about manipulating *.deb files;\n\n"
++             "Options marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n")
++QUERY_NO_ACTION = ("dpkg-query: error: need an action option\n\n"
++                   "Use --help for help about querying packages.\n")
++ABBREV = {"install": "i", "hold": "h", "deinstall": "r", "purge": "p", "unknown": "u"}
++STATE = {"not-installed": "n", "config-files": "c", "half-installed": "H", "unpacked": "U",
++         "half-configured": "F", "triggers-awaited": "W", "triggers-pending": "t",
++         "installed": "i"}
++
++
++class Package:
++    def __init__(self, text: str = "", name: str = "") -> None:
++        self.text = text
++        self.fields: dict[str, str] = {}
++        key = None
++        for line in text.split("\n"):
++            if line.startswith((" ", "\t")) and key:
++                self.fields[key] += "\n" + line
++            elif ":" in line:
++                key, _, value = line.partition(":")
++                self.fields[key] = value.strip()
++        self.name = self.fields.get("Package", name)
++        self.installed = bool(text)
++
++    def get(self, key: str) -> str:
++        return self.fields.get(key, "")
++
++    @property
++    def shown_name(self) -> str:
++        if self.get("Multi-Arch") == "same":
++            return f"{self.name}:{self.get('Architecture')}"
++        return self.name
++
++    @property
++    def abbrev(self) -> str:
++        if not self.installed:
++            return "un "
++        want, _, state = (self.get("Status").split() + ["", "", ""])[:3]
++        return ABBREV.get(want, "u") + STATE.get(state, "n") + " "
++
++    @property
++    def summary(self) -> str:
++        return self.get("Description").split("\n")[0] if self.installed else ""
++
++
++def load(cmd: HoneyPotCommand) -> dict[str, Package]:
++    """Installed packages, plus every name their relations mention (dpkg
++    knows those too, as not-installed)."""
++    try:
++        data = cmd.fs.file_contents(STATUS).decode("utf-8", "replace")
++    except (fs.FileNotFound, OSError):
++        data = ""
++    pkgs: dict[str, Package] = {}
++    for blk in data.split("\n\n"):
++        if blk.strip():
++            p = Package(blk.strip("\n"))
++            pkgs[p.name] = p
++    for p in list(pkgs.values()):
++        for rel in RELATIONS:
++            for alt in re.split(r"[,|]", p.get(rel)):
++                name = alt.strip().split(" ")[0].split(":")[0]
++                if name and name not in pkgs:
++                    pkgs[name] = Package(name=name)
++    return pkgs
++
++
++def matches(p: Package, pattern: str) -> bool:
++    name, _, arch = pattern.partition(":")
++    if arch and arch != p.get("Architecture"):
++        return False
++    return fnmatch.fnmatchcase(p.name, name)
++
++
++class Command_dpkg(HoneyPotCommand):
++    prog = "dpkg"
++
++    def err(self, msg: str) -> None:
++        self.errorWrite(f"dpkg-query: {msg}\n")
++
++    def call(self) -> None:
++        args = list(self.args)
++        action = None
++        fmt = None
++        rest: list[str] = []
++        i = 0
++        while i < len(args):
++            a = args[i]
++            i += 1
++            if a in ("-l", "--list"):
++                action = "list"
++            elif a in ("-s", "--status"):
++                action = "status"
++            elif a in ("-W", "--show"):
++                action = "show"
++            elif a in ("-L", "--listfiles"):
++                action = "listfiles"
++            elif a == "--get-selections":
++                action = "selections"
++            elif a == "--print-architecture":
++                action = "arch"
++            elif a == "--version":
++                action = "version"
++            elif a in ("-f", "--showformat") and i < len(args):
++                fmt = args[i]
++                i += 1
++            elif a.startswith("--showformat="):
++                fmt = a.split("=", 1)[1]
++            elif a.startswith("-f") and len(a) > 2:
++                # dpkg's own parser (lib/dpkg/options.c) also takes -f=VALUE
++                fmt = a[3:] if a.startswith("-f=") else a[2:]
++            elif a in ("-i", "--install", "-r", "--remove", "-P", "--purge", "--configure",
++                       "--unpack", "-a", "--pending"):
++                action = action or ("install" if a in ("-i", "--install", "--unpack") else "remove")
++            elif a.startswith("-") and a != "-":
++                continue
++            else:
++                rest.append(a)
++        if action is None:
++            self.errorWrite(QUERY_NO_ACTION if self.prog == "dpkg-query" else NO_ACTION)
++            self.exit_code = 2
++            return
++        if action == "version":
++            self.write(VERSION_TEXT if self.prog == "dpkg" else
++                       "Debian dpkg-query package management program version 1.21.22 (amd64).\n"
++                       + VERSION_TEXT.split("\n", 1)[1])
++            return
++        if action == "arch":
++            self.write("amd64\n")
++            return
++        if action in ("install", "remove"):
++            self.modify(action, rest)
++            return
++        pkgs = load(self)
++        if action == "list":
++            self.list(pkgs, rest)
++        elif action == "status":
++            self.status(pkgs, rest)
++        elif action == "show":
++            self.show(pkgs, rest, fmt)
++        elif action == "selections":
++            for p in sorted(pkgs.values(), key=lambda x: x.name):
++                if p.installed:
++                    name = p.shown_name
++                    tabs = max(1, (48 - len(name) + 7) // 8)
++                    self.write(name + "\t" * tabs + "install\n")
++        elif action == "listfiles":
++            self.protocol.events.dispatch(
++                "cowrie.command.failed", "Command found but not emulated: %(input)s",
++                input=" ".join([self.prog, *self.args]),
++            )
++
++    def select(self, pkgs: dict[str, Package], patterns: list[str]) -> list[Package]:
++        if not patterns:
++            return sorted((p for p in pkgs.values() if p.installed), key=lambda x: x.name)
++        found = []
++        for pat in patterns:
++            hit = [p for p in pkgs.values() if matches(p, pat)]
++            if not hit:
++                self.err(f"no packages found matching {pat}")
++                self.exit_code = 1
++            found += [p for p in hit if p not in found]
++        return sorted(found, key=lambda x: x.name)
++
++    def list(self, pkgs: dict[str, Package], patterns: list[str]) -> None:
++        rows = self.select(pkgs, patterns)
++        if not rows:
++            return
++        cells = [(p.abbrev, p.shown_name, p.get("Version") if p.installed else "<none>",
++                  p.get("Architecture") if p.installed else "<none>",
++                  p.summary if p.installed else "(no description available)") for p in rows]
++        nw = max([14] + [len(c[1]) for c in cells])
++        vw = max([12] + [len(c[2]) for c in cells])
++        aw = max([12] + [len(c[3]) for c in cells])
++        dw = max([33] + [len(c[4]) for c in cells])
++        out = ("Desired=Unknown/Install/Remove/Purge/Hold\n"
++               "| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n"
++               "|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n"
++               f"||/ {'Name':<{nw}} {'Version':<{vw}} {'Architecture':<{aw}} Description\n"
++               f"+++-{'=' * nw}-{'=' * vw}-{'=' * aw}-{'=' * dw}\n")
++        for ab, name, ver, arch, desc in cells:
++            out += f"{ab} {name:<{nw}} {ver:<{vw}} {arch:<{aw}} {desc}\n"
++        self.write(out)
++
++    def status(self, pkgs: dict[str, Package], names: list[str]) -> None:
++        if not names:
++            self.errorWrite("dpkg-query: error: --status needs at least one package name argument\n\n"
++                            "Use --help for help about querying packages.\n")
++            self.exit_code = 2
++            return
++        shown = []
++        for n in names:
++            p = pkgs.get(n.split(":")[0])
++            if p is None or not p.installed:
++                self.err(f"package '{n}' is not installed and no information is available")
++                self.exit_code = 1
++                continue
++            shown.append(p.text)
++        if self.exit_code:
++            self.errorWrite("Use dpkg --info (= dpkg-deb --info) to examine archive files.\n")
++        if shown:
++            self.write("\n\n".join(shown) + "\n")
++
++    def show(self, pkgs: dict[str, Package], patterns: list[str], fmt: str | None) -> None:
++        fmt = fmt if fmt is not None else "${binary:Package}\t${Version}\n"
++        fmt = fmt.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
++        out = ""
++        for p in self.select(pkgs, patterns):
++            out += re.sub(r"\$\{([^}]+)\}", lambda m: self.field(p, m.group(1)), fmt)
++        self.write(out)
++
++    def field(self, p: Package, spec: str) -> str:
++        name, _, width = spec.partition(";")
++        if name == "binary:Package":
++            value = p.shown_name
++        elif name == "Package":
++            value = p.name
++        elif name == "db:Status-Abbrev":
++            value = p.abbrev
++        elif name == "db:Status-Want":
++            value = (p.get("Status").split() or ["unknown"])[0] if p.installed else "unknown"
++        elif name == "db:Status-Status":
++            value = (p.get("Status").split() + ["", "", ""])[2] if p.installed else "not-installed"
++        elif name == "binary:Summary":
++            value = p.summary
++        elif name == "Status" and not p.installed:
++            value = "unknown ok not-installed"
++        else:
++            value = p.get(name)
++        if width.lstrip("-").isdigit():
++            w = int(width)
++            value = value[: abs(w)]
++            value = value.ljust(-w) if w < 0 else value.rjust(w)
++        return value
++
++    def modify(self, action: str, args: list[str]) -> None:
++        if int(self.user.get("uid", 0)) != 0:
++            self.errorWrite("dpkg: error: requested operation requires superuser privilege\n")
++            self.exit_code = 2
++            return
++        if not args:
++            what = "--install" if action == "install" else "--remove"
++            self.errorWrite(f"dpkg: error: {what} needs at least one package archive file argument\n\n"
++                            "Type dpkg --help for help about installing and deinstalling packages [*];\n"
++                            "Use 'apt' or 'aptitude' for user-friendly package management;\n"
++                            "Type dpkg -Dhelp for a list of dpkg debug flag values;\n"
++                            "Type dpkg --force-help for a list of forcing options;\n"
++                            "Type dpkg-deb --help for help about manipulating *.deb files;\n\n"
++                            "Options marked [*] produce a lot of output - pipe it through 'less' or 'more' !\n")
++            self.exit_code = 2
++            return
++        if action == "install":
++            failed = []
++            for a in args:
++                path = self.fs.resolve_path(a, self.cwd)
++                if not self.fs.exists(path):
++                    self.errorWrite(f"dpkg: error: cannot access archive '{a}': No such file or directory\n")
++                    self.exit_code = 2
++                    return
++                self.errorWrite(f"dpkg-deb: error: '{a}' is not a Debian format archive\n"
++                                f"dpkg: error processing archive {a} (--install):\n"
++                                " dpkg-deb --control subprocess returned error exit status 2\n")
++                failed.append(a)
++            self.errorWrite("Errors were encountered while processing:\n"
++                            + "".join(f" {a}\n" for a in failed))
++            self.exit_code = 1
++            return
++        pkgs = load(self)
++        for a in args:
++            p = pkgs.get(a.split(":")[0])
++            if p is None or not p.installed:
++                self.errorWrite(f"dpkg: warning: ignoring request to remove {a} which isn't installed\n")
++                continue
++            if p.get("Essential") == "yes" or p.get("Priority") == "required":
++                self.errorWrite(f"dpkg: error processing package {p.name} (--remove):\n"
++                                " this is an essential package; it should not be removed\n"
++                                "Errors were encountered while processing:\n"
++                                f" {p.name}\n")
++                self.exit_code = 1
++                continue
++            self.write("(Reading database ... 18736 files and directories currently installed.)\n"
++                       f"Removing {p.name} ({p.get('Version')}) ...\n")
++
++
++class Command_dpkg_query(Command_dpkg):
++    prog = "dpkg-query"
++
++
++for _d in ("/usr/bin", "/bin"):
++    commands[f"{_d}/dpkg"] = Command_dpkg
++    commands[f"{_d}/dpkg-query"] = Command_dpkg_query
++commands["dpkg"] = Command_dpkg
++commands["dpkg-query"] = Command_dpkg_query
+diff --git a/src/cowrie/commands/gzip.py b/src/cowrie/commands/gzip.py
+new file mode 100644
+index 00000000..131e42ee
+--- /dev/null
++++ b/src/cowrie/commands/gzip.py
+@@ -0,0 +1,525 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""gzip, gunzip and uncompress from gzip 1.12 (Debian 12).
++
++Upstream cowrie had no gzip: its files exist in the pickle, so bash ran them
++and answered "cannot execute binary file: Exec format error". Debian's
++/usr/bin/gunzip and /usr/bin/uncompress are shell scripts that run
++`gzip -d "$@"`, so every message is gzip's own (gzip.c: treat_file(),
++treat_stdin(), get_suffix(), check_ofname(), do_list(), display_ratio()).
++Messages and the -l/-v layouts were checked against the real gzip 1.12.
++"""
++
++from __future__ import annotations
++
++import posixpath
++import stat
++import struct
++import time
++import zlib
++from typing import Any
++
++from cowrie.commands.zcat import gunzip
++from cowrie.shell import fs
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++HELP = """Usage: gzip [OPTION]... [FILE]...
++Compress or uncompress FILEs (by default, compress FILES in-place).
++
++Mandatory arguments to long options are mandatory for short options too.
++
++  -c, --stdout      write on standard output, keep original files unchanged
++  -d, --decompress  decompress
++  -f, --force       force overwrite of output file and compress links
++  -h, --help        give this help
++  -k, --keep        keep (don't delete) input files
++  -l, --list        list compressed file contents
++  -L, --license     display software license
++  -n, --no-name     do not save or restore the original name and timestamp
++  -N, --name        save or restore the original name and timestamp
++  -q, --quiet       suppress all warnings
++  -r, --recursive   operate recursively on directories
++      --rsyncable   make rsync-friendly archive
++  -S, --suffix=SUF  use suffix SUF on compressed files
++      --synchronous synchronous output (safer if system crashes, but slower)
++  -t, --test        test compressed file integrity
++  -v, --verbose     verbose mode
++  -V, --version     display version number
++  -1, --fast        compress faster
++  -9, --best        compress better
++
++With no FILE, or when FILE is -, read standard input.
++
++Report bugs to <bug-gzip@gnu.org>.
++"""
++
++VERSION = """gzip 1.12
++Copyright (C) 2018 Free Software Foundation, Inc.
++Copyright (C) 1993 Jean-loup Gailly.
++This is free software.  You may redistribute copies of it under the terms of
++the GNU General Public License <https://www.gnu.org/licenses/gpl.html>.
++There is NO WARRANTY, to the extent permitted by law.
++
++Written by Jean-loup Gailly.
++"""
++
++LICENSE = """Copyright (C) 2018 Free Software Foundation, Inc.
++Copyright (C) 1993 Jean-loup Gailly.
++This is free software.  You may redistribute copies of it under the terms of
++the GNU General Public License <https://www.gnu.org/licenses/gpl.html>.
++There is NO WARRANTY, to the extent permitted by law.
++"""
++
++LONG = {
++    "stdout": "c", "to-stdout": "c", "decompress": "d", "uncompress": "d",
++    "force": "f", "help": "h", "keep": "k", "list": "l", "license": "L",
++    "no-name": "n", "name": "N", "quiet": "q", "silent": "q",
++    "recursive": "r", "test": "t", "verbose": "v", "version": "V",
++    "fast": "1", "best": "9", "rsyncable": "", "synchronous": "",
++    "no-time": "", "suffix": "S",
++}
++KNOWN_SUFFIXES = (".gz", ".z", "-gz", "-z", "_z", ".tgz", ".taz")
++OK, ERROR, WARNING = 0, 1, 2
++
++
++def ratio(num: int, den: int) -> str:
++    """display_ratio(): 100*num/den with one decimal, width 5."""
++    return "%5.1f%%" % (0.0 if den == 0 else 100.0 * num / den)
++
++
++def compress(data: bytes, name: str | None, mtime: int, level: int) -> bytes:
++    """A gzip member as gzip writes it: FNAME when compressing a named file,
++    XFL 2 for -9 and 4 for -1, OS 3 (Unix)."""
++    flags = 0x08 if name else 0
++    xfl = 2 if level == 9 else 4 if level == 1 else 0
++    head = b"\x1f\x8b\x08" + bytes([flags]) + struct.pack("<I", mtime & 0xFFFFFFFF)
++    head += bytes([xfl, 3])
++    if name:
++        head += name.encode("latin-1", "replace") + b"\x00"
++    c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
++    body = c.compress(data) + c.flush()
++    return head + body + struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
++
++
++def header_info(data: bytes) -> tuple[int, int, str | None]:
++    """(header length, stored mtime, stored name) of the first member."""
++    flg = data[3]
++    mtime = struct.unpack("<I", data[4:8])[0]
++    pos = 10
++    if flg & 0x04:
++        pos += 2 + struct.unpack("<H", data[pos:pos + 2])[0]
++    name = None
++    if flg & 0x08:
++        end = data.index(b"\x00", pos)
++        name = data[pos:end].decode("latin-1")
++        pos = end + 1
++    if flg & 0x10:
++        pos = data.index(b"\x00", pos) + 1
++    if flg & 0x02:
++        pos += 2
++    return pos, mtime, name
++
++
++class Command_gzip(HoneyPotCommand):
++    consumes_stdin = True
++
++    def start(self) -> None:
++        self.status = OK
++        self.pending: list[str] = []
++        self.collected: list[str] = []
++        self.asking: tuple[str, str, bytes, Any] | None = None
++        self.listed = [0, 0, 0]  # files, compressed, uncompressed
++        self.list_attempts = 0
++        self.last_head = 0
++        if not self.parse():
++            self.exit()
++            return
++        if not self.files:
++            self.files = ["-"]
++        self.pending = list(self.files)
++        self.run()
++
++    # ------------------------------------------------------------ options
++    def parse(self) -> bool:
++        self.opt: set[str] = set()
++        self.level = 6
++        self.suffix = ".gz"
++        self.files: list[str] = []
++        prog = posixpath.basename(self.comm or "gzip")
++        if prog in ("gunzip", "uncompress"):
++            self.opt.add("d")
++        args = list(self.args)
++        i = 0
++        while i < len(args):
++            a = args[i]
++            i += 1
++            if a == "--":
++                self.files += args[i:]
++                break
++            if a.startswith("--") and len(a) > 2:
++                key, _, val = a[2:].partition("=")
++                full = [k for k in LONG if k.startswith(key)]
++                if key in LONG:
++                    full = [key]
++                if len(full) != 1:
++                    kind = "ambiguous" if full else "unrecognized"
++                    self.errorWrite(f"gzip: {kind} option '{a}'\n"
++                                    "Try `gzip --help' for more information.\n")
++                    self.exit_code = ERROR
++                    return False
++                flag = LONG[full[0]]
++                if flag == "S":
++                    if not val and i < len(args):
++                        val = args[i]
++                        i += 1
++                    self.suffix = val
++                elif flag:
++                    if not self.flag(flag):
++                        return False
++                continue
++            if a.startswith("-") and len(a) > 1:
++                j = 1
++                while j < len(a):
++                    ch = a[j]
++                    j += 1
++                    if ch == "S":
++                        val = a[j:] or (args[i] if i < len(args) else "")
++                        if not a[j:]:
++                            i += 1
++                        self.suffix = val
++                        break
++                    if ch not in "cdfhklLnNqrtvV123456789":
++                        self.errorWrite(f"gzip: invalid option -- '{ch}'\n"
++                                        "Try `gzip --help' for more information.\n")
++                        self.exit_code = ERROR
++                        return False
++                    if not self.flag(ch):
++                        return False
++                continue
++            self.files.append(a)
++        if "l" in self.opt or "t" in self.opt:
++            self.opt.add("d")
++        if "t" in self.opt:
++            self.opt.add("c")
++        return True
++
++    def flag(self, ch: str) -> bool:
++        if ch == "h":
++            self.write(HELP)
++            return False
++        if ch == "V":
++            self.write(VERSION)
++            return False
++        if ch == "L":
++            self.write(LICENSE)
++            return False
++        if ch.isdigit():
++            self.level = int(ch)
++            return True
++        if ch == "q":
++            self.opt.discard("v")
++        if ch == "v":
++            self.opt.discard("q")
++        self.opt.add(ch)
++        return True
++
++    # ------------------------------------------------------------ output
++    def warn(self, msg: str, quiet_ok: bool = False) -> None:
++        """WARN(): a warning sets exit status 2; get_suffix's "unknown
++        suffix" sets it only when it is shown (not with -q)."""
++        if "q" not in self.opt:
++            self.errorWrite(f"gzip: {msg}\n")
++        elif quiet_ok:
++            return
++        if self.status == OK:
++            self.status = WARNING
++
++    def error(self, msg: str) -> None:
++        self.errorWrite(f"gzip: {msg}\n")
++        self.status = ERROR
++
++    def finish(self) -> None:
++        if "l" in self.opt and self.list_attempts > 1:
++            # do_list(-1): the totals ratio subtracts the header size of
++            # the last file listed only (gzip's own behaviour)
++            files, comp, unc = self.listed
++            line = "%19d %19d " % (comp, unc) if "v" not in self.opt else \
++                "                            %19d %19d " % (comp, unc)
++            self.write(line + ratio(unc - (comp - self.last_head), unc) + " (totals)\n")
++        self.exit_code = self.status
++        self.exit()
++
++    # ------------------------------------------------------------ main loop
++    def run(self) -> None:
++        while self.pending:
++            name = self.pending.pop(0)
++            if name == "-":
++                if not self.treat_stdin():
++                    return  # waits for the terminal / exec stdin
++            else:
++                self.treat_file(name)
++                if self.asking:
++                    return
++        self.finish()
++
++    def stdin_is_terminal(self) -> bool:
++        terminal = getattr(self.protocol, "terminal", None)
++        return self.input_data is None and bool(getattr(terminal, "has_pty", True))
++
++    def treat_stdin(self) -> bool:
++        decomp = "d" in self.opt
++        if "f" not in self.opt:
++            if decomp and self.input_data is None and self.stdin_is_terminal():
++                self.error("compressed data not read from a terminal. "
++                           "Use -f to force decompression.\nFor help, type: gzip -h")
++                return True
++            if not decomp and self.stdout_isatty():
++                self.error("compressed data not written to a terminal. "
++                           "Use -f to force compression.\nFor help, type: gzip -h")
++                return True
++        if self.input_data is None:
++            self.waiting = True
++            return False
++        self.stdin_data(self.input_data)
++        return True
++
++    def lineReceived(self, line: str) -> None:
++        if self.asking:
++            path, out, data, node = self.asking
++            self.asking = None
++            if line.strip().lower().startswith("y"):
++                self.store(path, out, data, node)
++            else:
++                self.errorWrite("\tnot overwritten\n")
++                if self.status == OK:
++                    self.status = WARNING
++            self.run()
++            return
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s",
++            realm="gzip", input=line,
++        )
++        if getattr(self, "waiting", False):
++            self.collected.append(line.rstrip("\n"))
++
++    def eofReceived(self) -> None:
++        if getattr(self, "waiting", False):
++            self.waiting = False
++            live = self.stdin_log_contents()
++            if live is None:
++                live = "".join(x + "\n" for x in self.collected).encode("utf-8", "surrogateescape")
++            self.stdin_data(live)
++            self.run()
++            return
++        self.exit()
++
++    def stdin_data(self, data: bytes) -> None:
++        if "d" not in self.opt:
++            self.writeBytes(compress(data, None, 0, self.level))
++            return
++        if "l" in self.opt:
++            self.list_one(data, "stdout")
++            return
++        out = self.decompress(data, "stdin")
++        if out is not None and "t" not in self.opt:
++            self.writeBytes(out)
++
++    # ------------------------------------------------------------ files
++    def decompress(self, data: bytes, name: str) -> bytes | None:
++        if data[:2] == b"\x1f\x8b" and len(data) > 3 and data[2] == 8 and data[3] & 0xE0 == 0 \
++                and data[3] & 0x20 == 0:
++            try:
++                return gunzip(data)
++            except (zlib.error, ValueError, IndexError, struct.error):
++                self.error(f"{name}: invalid compressed data--format violated")
++                return None
++        if data[:2] == b"\x1f\x8b" and len(data) > 3:
++            if data[2] != 8:
++                self.error(f"{name}: unknown method {data[2]} -- not supported")
++            else:
++                self.error(f"{name} is encrypted -- not supported")
++            return None
++        if not data:
++            self.error(f"{name}: unexpected end of file")
++            return None
++        if "f" in self.opt and "c" in self.opt:
++            return data
++        # get_method() starts this message with a newline
++        self.errorWrite(f"\ngzip: {name}: not in gzip format\n")
++        self.status = ERROR
++        return None
++
++    def strip_suffix(self, name: str) -> str | None:
++        base = posixpath.basename(name)
++        lower = base.lower()
++        suffixes = (self.suffix,) + KNOWN_SUFFIXES if self.suffix else KNOWN_SUFFIXES
++        for suf in suffixes:
++            if suf and lower.endswith(suf.lower()) and len(base) > len(suf):
++                stem = name[: len(name) - len(suf)]
++                return stem + ".tar" if suf in (".tgz", ".taz") else stem
++        return None
++
++    def treat_file(self, name: str) -> None:
++        decomp = "d" in self.opt
++        path = self.fs.resolve_path(name, self.cwd)
++        if not self.fs.lexists(path) and decomp and self.strip_suffix(name) is None:
++            # get_suffix(): gzip -d foo tries foo.gz
++            alt = self.fs.resolve_path(name + self.suffix, self.cwd)
++            if self.fs.exists(alt):
++                name, path = name + self.suffix, alt
++            else:
++                self.error(f"{name}{self.suffix}: No such file or directory")
++                return
++        if not self.fs.lexists(path):
++            self.error(f"{name}: No such file or directory")
++            return
++        if self.fs.isdir(path):
++            if "r" in self.opt:
++                for child in sorted(self.fs.listdir(path)):
++                    self.pending.insert(0, posixpath.join(name, child))
++                return
++            self.warn(f"{name} is a directory -- ignored")
++            return
++        node = self.fs.getfile(path, follow_symlinks=False)
++        if node and node[fs.A_TYPE] == fs.T_LINK and "f" not in self.opt and "c" not in self.opt:
++            # open_input_file() uses O_NOFOLLOW unless -f or -c
++            self.error(f"{name}: Too many levels of symbolic links")
++            return
++        node = self.fs.getfile(path)
++        if node is None or node[fs.A_TYPE] != fs.T_FILE:
++            self.warn(f"{name} is not a directory or a regular file - ignored")
++            return
++        if not decomp and self.strip_suffix(name) is not None and "f" not in self.opt \
++                and "c" not in self.opt:
++            # treat_file(): reported, but the exit status stays 0
++            if "q" not in self.opt:
++                self.errorWrite(f"gzip: {name} already has {self.suffix} suffix -- unchanged\n")
++            return
++        if decomp and "c" not in self.opt and "l" not in self.opt and self.strip_suffix(name) is None:
++            self.warn(f"{name}: unknown suffix -- ignored", quiet_ok=True)
++            return
++        try:
++            data = self.fs.file_contents(path)
++        except fs.ReadDenied:
++            self.error(f"{name}: Permission denied")
++            return
++        except (fs.FileNotFound, OSError):
++            self.error(f"{name}: No such file or directory")
++            return
++
++        if "l" in self.opt:
++            self.list_one(data, self.strip_suffix(name) or name)
++            return
++        if decomp:
++            out = self.decompress(data, name)
++            if out is None or "t" in self.opt:
++                if out is not None and "v" in self.opt:
++                    self.errorWrite(f"{name}:\t OK\n")
++                return
++            if "c" in self.opt:
++                self.writeBytes(out)
++                return
++            target = self.strip_suffix(name) or name
++            self.replace(name, path, target, out, node, len(data), len(out), data)
++            return
++        mtime = int(node[fs.A_CTIME])
++        stored = None if "n" in self.opt else posixpath.basename(name)
++        out = compress(data, stored, 0 if "n" in self.opt else mtime, self.level)
++        if "c" in self.opt:
++            self.writeBytes(out)
++            return
++        self.replace(name, path, name + self.suffix, out, node, len(data), len(out), out)
++
++    def replace(self, name: str, path: str, target: str, out: bytes, node: Any,
++                insize: int, outsize: int, packed: bytes) -> None:
++        """Write target, then remove the input (unless -k), as gzip does."""
++        tpath = self.fs.resolve_path(target, self.cwd)
++        folder = posixpath.dirname(tpath)
++        if not self.fs.permitted(folder, "w", self.user) or folder.startswith(("/proc", "/sys")):
++            self.error(f"{target}: Permission denied")
++            return
++        self.verbose = (insize, outsize, packed)
++        if self.fs.lexists(tpath) and "f" not in self.opt:
++            if self.stdin_is_terminal() and self.input_data is None:
++                self.errorWrite(f"gzip: {target} already exists; do you wish to overwrite (y or n)? ")
++                self.asking = (path, target, out, (name, node))
++                return
++            self.errorWrite(f"gzip: {target} already exists;\tnot overwritten\n")
++            if self.status == OK:
++                self.status = WARNING
++            return
++        self.store(path, target, out, (name, node))
++
++    def store(self, path: str, target: str, out: bytes, info: Any) -> None:
++        name, node = info
++        tpath = self.fs.resolve_path(target, self.cwd)
++        uid = int(self.user.get("uid", 0))
++        owner = (node[fs.A_UID], node[fs.A_GID]) if uid == 0 else (uid, int(self.user.get("gid", 0)))
++        write_node(self, tpath, out, owner, stat.S_IMODE(node[fs.A_MODE]), node[fs.A_CTIME])
++        if "v" in self.opt:
++            insize, outsize, packed = self.verbose
++            if "d" in self.opt:
++                hlen = header_info(packed)[0] + 8
++                pct = ratio(outsize - (insize - hlen), outsize)
++            else:
++                hlen = header_info(packed)[0] + 8
++                pct = ratio(insize - (outsize - hlen), insize)
++            self.errorWrite(f"{name}:\t{pct} -- replaced with {target}\n"
++                            if "k" not in self.opt else f"{name}:\t{pct} -- created {target}\n")
++        if "k" not in self.opt:
++            try:
++                self.fs.remove(path)
++            except OSError:
++                pass
++
++    def list_one(self, data: bytes, shown: str) -> None:
++        self.list_attempts += 1
++        if data[:2] != b"\x1f\x8b" or len(data) < 18:
++            self.errorWrite(f"\ngzip: {shown if shown != 'stdout' else 'stdin'}: not in gzip format\n")
++            self.status = ERROR
++            self.last_head = 0
++            return
++        hlen, mtime, _ = header_info(data)
++        crc, isize = struct.unpack("<II", data[-8:])
++        comp = len(data)
++        packed = comp - hlen - 8
++        if "v" in self.opt and self.listed[0] == 0:
++            self.write("method  crc     date  time           compressed        uncompressed  ratio uncompressed_name\n")
++        elif self.listed[0] == 0:
++            self.write("         compressed        uncompressed  ratio uncompressed_name\n")
++        line = ""
++        if "v" in self.opt:
++            stamp = time.strftime("%b %e %H:%M", time.localtime(mtime)) if mtime else "Dec 31 1969"
++            line = f"defla {crc:08x} {stamp} "
++        line += "%19d %19d " % (comp, isize) + ratio(isize - packed, isize) + f" {shown}\n"
++        self.write(line)
++        self.listed = [self.listed[0] + 1, self.listed[1] + comp, self.listed[2] + isize]
++        self.last_head = hlen + 8
++
++
++def write_node(cmd: HoneyPotCommand, path: str, data: bytes, owner: tuple[int, int],
++               mode: int, mtime: float) -> None:
++    """Create path holding data, with owner, permission bits and mtime."""
++    import os
++    import tempfile
++
++    from cowrie.core.config import CowrieConfig
++
++    cmd.fs.mkfile(path, owner[0], owner[1], len(data), stat.S_IFREG | mode, mtime)
++    node = cmd.fs.getfile(path)
++    folder = CowrieConfig.get("honeypot", "download_path", fallback=tempfile.gettempdir())
++    fd, real = tempfile.mkstemp(dir=folder if os.path.isdir(folder) else None)
++    with os.fdopen(fd, "wb") as f:
++        f.write(data)
++    cmd.fs.update_realfile(node, real)
++    cmd.fs.backing_files.add(real)
++
++
++for _d in ("/usr/bin", "/bin"):
++    commands[f"{_d}/gzip"] = Command_gzip
++    commands[f"{_d}/gunzip"] = Command_gzip
++    commands[f"{_d}/uncompress"] = Command_gzip
++commands["gzip"] = Command_gzip
++commands["gunzip"] = Command_gzip
++commands["uncompress"] = Command_gzip
+diff --git a/src/cowrie/commands/kill.py b/src/cowrie/commands/kill.py
+new file mode 100644
+index 00000000..2ea7079e
+--- /dev/null
++++ b/src/cowrie/commands/kill.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""kill, the bash 5.2 builtin (builtins/kill.def, jobs.c, siglist).
++
++Upstream cowrie ran kill as a no-op, so `kill %1` printed nothing where bash
++says "kill: %1: no such job" (SANS ISC diary 32840 lists it among the last
++commands before bots disconnect). Messages were checked against bash 5.2.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++SIGNALS = [
++    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1",
++    "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP",
++    "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH",
++    "IO", "PWR", "SYS",
++]
++NUMBER = {name: i + 1 for i, name in enumerate(SIGNALS)}
++NUMBER.update({"IOT": 6, "POLL": 29, "CLD": 17})
++for _i in range(34, 65):
++    if _i <= 49:
++        NUMBER["RTMIN" if _i == 34 else f"RTMIN+{_i - 34}"] = _i
++    else:
++        NUMBER["RTMAX" if _i == 64 else f"RTMAX-{64 - _i}"] = _i
++NAME = {}
++for _n, _v in NUMBER.items():
++    if _n not in ("IOT", "POLL", "CLD"):
++        NAME[_v] = _n
++USAGE = "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]\n"
++
++
++def signal_number(spec: str) -> int | None:
++    """decode_signal(): a number, or a name with or without SIG, any case."""
++    if spec.isdigit():
++        n = int(spec)
++        return n if 0 <= n <= 64 and (n in NAME or n == 0) else None
++    name = spec.upper()
++    if name.startswith("SIG"):
++        name = name[3:]
++    return NUMBER.get(name)
++
++
++def signal_table() -> str:
++    """kill -l: five per line, "%2d) SIG%s" and a tab after each."""
++    out = ""
++    nums = sorted(NAME)
++    for i, n in enumerate(nums):
++        out += f"{n:2d}) SIG{NAME[n]}"
++        if i % 5 == 4:
++            out += "\n"
++        else:
++            out += "\t"
++    if len(nums) % 5:
++        out += "\n"
++    return out
++
++
++class Command_kill(HoneyPotCommand):
++    def err(self, msg: str) -> None:
++        self.errorWrite(f"{self.shell.error_prefix()}kill: {msg}\n")
++        self.exit_code = 1
++
++    def call(self) -> None:
++        args = list(self.args)
++        if not args:
++            self.errorWrite(USAGE)
++            self.exit_code = 2
++            return
++        sig = 15  # noqa: F841 (parsed as bash does; not acted on)
++        while args and args[0].startswith("-") and args[0] != "-":
++            a = args.pop(0)
++            if a == "--":
++                break
++            if a in ("-l", "-L"):
++                self.list_signals(args)
++                return
++            if a in ("-s", "-n"):
++                if not args:
++                    self.err(f"{a}: option requires an argument")
++                    return
++                spec = args.pop(0)
++                n = signal_number(spec)
++                if n is None:
++                    self.err(f"{spec}: invalid signal specification")
++                    return
++                sig = n
++                continue
++            n = signal_number(a[1:])
++            if n is None:
++                self.err(f"{a[1:]}: invalid signal specification")
++                return
++            sig = n
++        if not args:
++            self.errorWrite(USAGE)
++            self.exit_code = 2
++            return
++        from cowrie.commands.coreutils import process_table
++
++        table = process_table(self)
++        live = {int(getattr(i, "pid", -1)) for i in self.protocol.cmdstack}
++        uid = int(self.user.get("uid", 0))
++        for target in args:
++            if target.startswith("%"):
++                self.err(f"{target}: no such job")
++                continue
++            body = target[1:] if target.startswith("-") else target
++            if not body.isdigit():
++                self.err(f"{target}: arguments must be process or job IDs")
++                continue
++            pid = int(body)
++            proc = table.get(pid)
++            if proc is None and pid not in live:
++                self.err(f"({target}) - No such process")
++                continue
++            owner = int(proc.user["uid"]) if proc is not None else uid
++            if uid != 0 and owner != uid:
++                self.err(f"({target}) - Operation not permitted")
++                continue
++            # Delivered: kill(2) succeeded. The emulation keeps the process
++            # running whatever the signal (sig is parsed, not acted on).
++
++    def list_signals(self, specs: list[str]) -> None:
++        if not specs:
++            self.write(signal_table())
++            return
++        for spec in specs:
++            if spec.isdigit():
++                n = int(spec)
++                if n > 128:
++                    n -= 128  # an exit status: 128 + signal
++                if n in NAME:
++                    self.write(NAME[n] + "\n")
++                else:
++                    self.err(f"{spec}: invalid signal specification")
++            else:
++                n = signal_number(spec)
++                if n is None:
++                    self.err(f"{spec}: invalid signal specification")
++                else:
++                    self.write(f"{n}\n")
++
++
++commands["kill"] = Command_kill
+diff --git a/src/cowrie/commands/openssl.py b/src/cowrie/commands/openssl.py
+new file mode 100644
+index 00000000..45a29073
+--- /dev/null
++++ b/src/cowrie/commands/openssl.py
+@@ -0,0 +1,445 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""openssl from OpenSSL 3.0.15 (Debian 12, package 3.0.15-1~deb12u1).
++
++Debian 12 always has /usr/bin/openssl (ca-certificates depends on it);
++upstream cowrie had none, so `openssl passwd -1 ...` (a common bot step,
++SANS ISC diary 30604) said "command not found". Implemented: version,
++passwd (-1, -5, -6, -apr1, -salt, -stdin), rand, dgst and the digest
++commands, base64 / enc -base64, s_client (the connection is refused) and
++help. Message layouts were checked against OpenSSL 3.0.13; the 3.0 series
++keeps them. Other commands of the list run without output (logged).
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import os
++import random
++from typing import Any
++
++from cowrie.shell import fs
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++VERSION = "OpenSSL 3.0.15 3 Sep 2024 (Library: OpenSSL 3.0.15 3 Sep 2024)"
++VERSION_A = VERSION + """
++built on: Thu Oct 24 15:02:00 2024 UTC
++platform: debian-amd64
++options:  bn(64,64)
++compiler: gcc -fPIC -pthread -m64 -Wa,--noexecstack -Wall -fzero-call-used-regs=used-gpr -DOPENSSL_TLS_SECURITY_LEVEL=2 -Wa,--noexecstack -g -O2 -ffile-prefix-map=/build/reproducible-path/openssl-3.0.15=. -fstack-protector-strong -Wformat -Werror=format-security -DOPENSSL_USE_NODELETE -DL_ENDIAN -DOPENSSL_PIC -DOPENSSL_BUILDING_OPENSSL -DNDEBUG -Wdate-time -D_FORTIFY_SOURCE=2
++OPENSSLDIR: "/usr/lib/ssl"
++ENGINESDIR: "/usr/lib/x86_64-linux-gnu/engines-3"
++MODULESDIR: "/usr/lib/x86_64-linux-gnu/ossl-modules"
++Seeding source: os-specific
++CPUINFO: OPENSSL_ia32cap=0x7ffaf3bfffebffff:0x27ab
++"""
++
++STANDARD = """asn1parse ca ciphers cmp cms crl crl2pkcs7 dgst dhparam dsa dsaparam ec
++ecparam enc engine errstr fipsinstall gendsa genpkey genrsa help info kdf list mac
++nseq ocsp passwd pkcs12 pkcs7 pkcs8 pkey pkeyparam pkeyutl prime rand rehash req
++rsa rsautl s_client s_server s_time sess_id smime speed spkac srp storeutl ts
++verify version x509""".split()
++DIGESTS = """blake2b512 blake2s256 md4 md5 rmd160 sha1 sha224 sha256 sha3-224
++sha3-256 sha3-384 sha3-512 sha384 sha512 sha512-224 sha512-256 shake128 shake256 sm3""".split()
++CIPHERS = """aes-128-cbc aes-128-ecb aes-192-cbc aes-192-ecb aes-256-cbc aes-256-ecb
++aria-128-cbc aria-128-cfb aria-128-cfb1 aria-128-cfb8 aria-128-ctr aria-128-ecb
++aria-128-ofb aria-192-cbc aria-192-cfb aria-192-cfb1 aria-192-cfb8 aria-192-ctr
++aria-192-ecb aria-192-ofb aria-256-cbc aria-256-cfb aria-256-cfb1 aria-256-cfb8
++aria-256-ctr aria-256-ecb aria-256-ofb base64 bf bf-cbc bf-cfb bf-ecb bf-ofb
++camellia-128-cbc camellia-128-ecb camellia-192-cbc camellia-192-ecb camellia-256-cbc
++camellia-256-ecb cast cast-cbc cast5-cbc cast5-cfb cast5-ecb cast5-ofb des
++des-cbc des-cfb des-ecb des-ede des-ede-cbc des-ede-cfb des-ede-ofb des-ede3
++des-ede3-cbc des-ede3-cfb des-ede3-ofb des-ofb des3 desx rc2 rc2-40-cbc rc2-64-cbc
++rc2-cbc rc2-cfb rc2-ecb rc2-ofb rc4 rc4-40 seed seed-cbc seed-cfb seed-ecb seed-ofb
++sm4-cbc sm4-cfb sm4-ctr sm4-ecb sm4-ofb""".split()
++
++DIGEST_LABEL = {
++    "md5": "MD5", "sha1": "SHA1", "sha224": "SHA2-224", "sha256": "SHA2-256",
++    "sha384": "SHA2-384", "sha512": "SHA2-512", "sha512-224": "SHA2-512/224",
++    "sha512-256": "SHA2-512/256", "sha3-224": "SHA3-224", "sha3-256": "SHA3-256",
++    "sha3-384": "SHA3-384", "sha3-512": "SHA3-512", "blake2b512": "BLAKE2B-512",
++    "blake2s256": "BLAKE2S-256",
++}
++HASHLIB = {
++    "md5": "md5", "sha1": "sha1", "sha224": "sha224", "sha256": "sha256",
++    "sha384": "sha384", "sha512": "sha512", "sha512-224": "sha512_224",
++    "sha512-256": "sha512_256", "sha3-224": "sha3_224", "sha3-256": "sha3_256",
++    "sha3-384": "sha3_384", "sha3-512": "sha3_512", "blake2b512": "blake2b",
++    "blake2s256": "blake2s",
++}
++
++
++def help_text() -> str:
++    def table(title: str, names: list[str]) -> str:
++        out = f"{title}\n"
++        for i in range(0, len(names), 4):
++            out += "".join(f"{n:<18}" for n in names[i:i + 4]) + "\n"
++        return out + "\n"
++
++    return ("help:\n\n" + table("Standard commands", STANDARD)
++            + table("Message Digest commands (see the `dgst' command for more details)", DIGESTS)
++            + table("Cipher commands (see the `enc' command for more details)", CIPHERS))
++
++
++# ------------------------------------------------------------ crypt(3)
++ITOA64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
++
++
++def _to64(v: int, n: int) -> str:
++    out = ""
++    for _ in range(n):
++        out += ITOA64[v & 0x3F]
++        v >>= 6
++    return out
++
++
++def md5_crypt(pw: bytes, salt: str, magic: str = "$1$") -> str:
++    """The FreeBSD/OpenSSL MD5 crypt ($1$, and $apr1$ with the Apache magic)."""
++    salt = salt[:8]
++    s = salt.encode()
++    m = magic.encode()
++    alt = hashlib.md5(pw + s + pw).digest()
++    ctx = pw + m + s
++    n = len(pw)
++    while n > 0:
++        ctx += alt[: min(16, n)]
++        n -= 16
++    i = len(pw)
++    while i:
++        ctx += b"\x00" if i & 1 else pw[:1]
++        i >>= 1
++    final = hashlib.md5(ctx).digest()
++    for i in range(1000):
++        c = (pw if i & 1 else final)
++        if i % 3:
++            c += s
++        if i % 7:
++            c += pw
++        c += (final if i & 1 else pw)
++        final = hashlib.md5(c).digest()
++    f = final
++    out = ""
++    for a, b, c in ((0, 6, 12), (1, 7, 13), (2, 8, 14), (3, 9, 15), (4, 10, 5)):
++        out += _to64((f[a] << 16) | (f[b] << 8) | f[c], 4)
++    out += _to64(f[11], 2)
++    return f"{magic}{salt}${out}"
++
++
++def sha_crypt(pw: bytes, salt: str, bits: int) -> str:
++    """SHA-crypt ($5$ / $6$, Drepper's specification), 5000 rounds."""
++    h = hashlib.sha256 if bits == 256 else hashlib.sha512
++    size = 32 if bits == 256 else 64
++    salt = salt[:16]
++    s = salt.encode()
++    b = h(pw + s + pw).digest()
++    a = pw + s
++    n = len(pw)
++    while n > size:
++        a += b
++        n -= size
++    a += b[:n]
++    i = len(pw)
++    while i:
++        a += b if i & 1 else pw
++        i >>= 1
++    a_d = h(a).digest()
++    dp = h(pw * len(pw)).digest()
++    p = (dp * (len(pw) // size + 1))[: len(pw)]
++    ds = h(s * (16 + a_d[0])).digest()
++    sb = (ds * (len(s) // size + 1))[: len(s)]
++    c = a_d
++    for r in range(5000):
++        t = p if r & 1 else c
++        if r % 3:
++            t += sb
++        if r % 7:
++            t += p
++        t += c if r & 1 else p
++        c = h(t).digest()
++    if bits == 256:
++        order = [(0, 10, 20), (21, 1, 11), (12, 22, 2), (3, 13, 23), (24, 4, 14),
++                 (15, 25, 5), (6, 16, 26), (27, 7, 17), (18, 28, 8), (9, 19, 29)]
++        out = "".join(_to64((c[x] << 16) | (c[y] << 8) | c[z], 4) for x, y, z in order)
++        out += _to64((c[31] << 8) | c[30], 3)
++        return f"$5${salt}${out}"
++    order = [(0, 21, 42), (22, 43, 1), (44, 2, 23), (3, 24, 45), (25, 46, 4),
++             (47, 5, 26), (6, 27, 48), (28, 49, 7), (50, 8, 29), (9, 30, 51),
++             (31, 52, 10), (53, 11, 32), (12, 33, 54), (34, 55, 13), (56, 14, 35),
++             (15, 36, 57), (37, 58, 16), (59, 17, 38), (18, 39, 60), (40, 61, 19),
++             (62, 20, 41)]
++    out = "".join(_to64((c[x] << 16) | (c[y] << 8) | c[z], 4) for x, y, z in order)
++    out += _to64(c[63], 2)
++    return f"$6${salt}${out}"
++
++
++def random_salt(n: int) -> str:
++    rnd = random.SystemRandom()
++    return "".join(rnd.choice(ITOA64) for _ in range(n))
++
++
++class Command_openssl(HoneyPotCommand):
++    consumes_stdin = True
++
++    def error_id(self) -> str:
++        """The thread id OpenSSL prints before each error line."""
++        if not hasattr(self, "_tid"):
++            self._tid = "%012X0000" % random.SystemRandom().randrange(0x7F0000000000, 0x7FFFFFFFFFFF)
++        return self._tid
++
++    def start(self) -> None:
++        self.pending_stdin: Any = None
++        if not self.args:
++            self.errorWrite(help_text())
++            self.exit()
++            return
++        sub = self.args[0]
++        rest = self.args[1:]
++        handler = {
++            "version": self.version, "help": self.help, "passwd": self.passwd,
++            "rand": self.rand, "dgst": self.dgst, "base64": self.b64, "enc": self.enc,
++            "s_client": self.s_client,
++        }.get(sub)
++        if handler is None and sub in HASHLIB:
++            self.dgst(rest, algo=sub)
++            return
++        if handler is None and sub in CIPHERS and sub == "base64":
++            handler = self.b64
++        if handler is None:
++            if sub in STANDARD or sub in DIGESTS or sub in CIPHERS:
++                self.protocol.events.dispatch(
++                    "cowrie.command.failed", "Command found but not emulated: %(input)s",
++                    input="openssl " + " ".join(self.args),
++                )
++                self.exit()
++                return
++            self.errorWrite(f"Invalid command '{sub}'; type \"help\" for a list.\n")
++            self.exit(1)
++            return
++        handler(rest)
++
++    def help(self, rest: list[str]) -> None:
++        self.errorWrite(help_text())
++        self.exit()
++
++    def version(self, rest: list[str]) -> None:
++        self.write((VERSION_A if "-a" in rest else VERSION + "\n"))
++        self.exit()
++
++    # ------------------------------------------------------------ passwd
++    def passwd(self, rest: list[str]) -> None:
++        scheme, salt, use_stdin, words = "1", None, False, []
++        i = 0
++        while i < len(rest):
++            a = rest[i]
++            i += 1
++            if a in ("-1", "-5", "-6", "-apr1", "-aixmd5"):
++                scheme = a[1:]
++            elif a == "-crypt":
++                scheme = "crypt"
++            elif a == "-salt" and i < len(rest):
++                salt = rest[i]
++                i += 1
++            elif a == "-stdin":
++                use_stdin = True
++            elif a in ("-noverify", "-quiet", "-table", "-reverse"):
++                continue
++            elif a.startswith("-"):
++                self.errorWrite(f"passwd: Unknown option: {a}\npasswd: Use -help for summary.\n")
++                self.exit(1)
++                return
++            else:
++                words.append(a)
++        self.scheme, self.salt = scheme, salt
++        if use_stdin or not words:
++            if self.input_data is not None:
++                words = self.input_data.decode("utf-8", "replace").splitlines()
++            elif not use_stdin:
++                self.errorWrite("Password: ")
++                self.pending_stdin = "passwd"
++                return
++            else:
++                self.pending_stdin = "passwd-stdin"
++                self.collected: list[str] = []
++                return
++        for w in words:
++            self.write(self.hash(w) + "\n")
++        self.exit()
++
++    def hash(self, word: str) -> str:
++        pw = word.encode()
++        if self.scheme == "5":
++            return sha_crypt(pw, self.salt or random_salt(16), 256)
++        if self.scheme == "6":
++            return sha_crypt(pw, self.salt or random_salt(16), 512)
++        if self.scheme == "apr1":
++            return md5_crypt(pw, self.salt or random_salt(8), "$apr1$")
++        return md5_crypt(pw, self.salt or random_salt(8))
++
++    def lineReceived(self, line: str) -> None:
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s", realm="openssl", input=line,
++        )
++        if self.pending_stdin == "passwd":
++            self.pending_stdin = "verify"
++            self.first = line
++            self.errorWrite("\nVerifying - Password: ")
++            return
++        if self.pending_stdin == "verify":
++            self.errorWrite("\n")
++            if line != self.first:
++                self.errorWrite("Verify failure\n")
++                self.exit(1)
++                return
++            self.write(self.hash(line) + "\n")
++            self.exit()
++            return
++        if self.pending_stdin == "passwd-stdin":
++            self.collected.append(line)
++
++    def eofReceived(self) -> None:
++        if self.pending_stdin == "passwd-stdin":
++            live = self.stdin_log_contents()
++            words = (live.decode("utf-8", "replace").splitlines() if live is not None
++                     else self.collected)
++            for w in words:
++                self.write(self.hash(w) + "\n")
++        elif self.pending_stdin in ("dgst", "b64"):
++            live = self.stdin_log_contents()
++            data = live if live is not None else "".join(
++                x + "\n" for x in getattr(self, "collected", [])).encode()
++            self.pending_func(data)
++        self.exit()
++
++    # ------------------------------------------------------------ rand
++    def rand(self, rest: list[str]) -> None:
++        mode, num = "raw", None
++        for a in rest:
++            if a == "-hex":
++                mode = "hex"
++            elif a == "-base64":
++                mode = "b64"
++            elif a.isdigit():
++                num = int(a)
++        if num is None:
++            self.errorWrite("rand: No arguments given.\nrand: Use -help for summary.\n")
++            self.exit(1)
++            return
++        data = os.urandom(num)
++        if mode == "hex":
++            self.write(data.hex() + "\n")
++        elif mode == "b64":
++            self.write(wrap64(base64.b64encode(data).decode()))
++        else:
++            self.writeBytes(data)
++        self.exit()
++
++    # ------------------------------------------------------------ files / stdin
++    def read_file(self, name: str) -> bytes | None:
++        path = self.fs.resolve_path(name, self.cwd)
++        try:
++            return self.fs.file_contents(path)
++        except fs.ReadDenied:
++            reason = "Permission denied"
++            code = "8000000D"
++            low = "1008000D"
++        except (fs.FileNotFound, IsADirectoryError, OSError):
++            reason = "No such file or directory"
++            code = "80000002"
++            low = "10080002"
++        tid = self.error_id()
++        self.errorWrite(f"{name}: {reason}\n"
++                        f"{tid}:error:{code}:system library:file_ctrl:{reason}:../crypto/bio/bss_file.c:297:calling fopen({name}, r)\n"
++                        f"{tid}:error:{low}:BIO routines:file_ctrl:system lib:../crypto/bio/bss_file.c:300:\n")
++        return None
++
++    def with_input(self, files: list[str], func: Any, kind: str) -> None:
++        if files:
++            for f in files:
++                data = self.read_file(f)
++                if data is None:
++                    self.exit(1)
++                    return
++                func(data, f)
++            self.exit()
++            return
++        if self.input_data is not None:
++            func(self.input_data, None)
++            self.exit()
++            return
++        self.pending_stdin = kind
++        self.pending_func = lambda d: func(d, None)
++        self.collected = []
++
++    # ------------------------------------------------------------ dgst
++    def dgst(self, rest: list[str], algo: str = "sha256") -> None:
++        reverse = False
++        files = []
++        for a in rest:
++            if a == "-r":
++                reverse = True
++            elif a.startswith("-") and a[1:] in HASHLIB:
++                algo = a[1:]
++            elif a.startswith("-"):
++                continue
++            else:
++                files.append(a)
++
++        def out(data: bytes, name: str | None) -> None:
++            digest = hashlib.new(HASHLIB[algo], data).hexdigest()
++            shown = name if name is not None else "stdin"
++            if reverse:
++                self.write(f"{digest} *{shown}\n")
++            else:
++                self.write(f"{DIGEST_LABEL[algo]}({shown})= {digest}\n")
++
++        self.with_input(files, out, "dgst")
++
++    # ------------------------------------------------------------ base64
++    def b64(self, rest: list[str]) -> None:
++        self.enc(["-base64", *rest])
++
++    def enc(self, rest: list[str]) -> None:
++        decode = "-d" in rest
++        if "-base64" not in rest and "-a" not in rest:
++            self.protocol.events.dispatch(
++                "cowrie.command.failed", "Command found but not emulated: %(input)s",
++                input="openssl enc " + " ".join(rest),
++            )
++            self.exit()
++            return
++        infile = None
++        if "-in" in rest and rest.index("-in") + 1 < len(rest):
++            infile = rest[rest.index("-in") + 1]
++
++        def out(data: bytes, name: str | None) -> None:
++            if decode:
++                try:
++                    self.writeBytes(base64.b64decode(b"".join(data.split()), validate=False))
++                except Exception:
++                    pass
++            else:
++                self.write(wrap64(base64.b64encode(data).decode()))
++
++        self.with_input([infile] if infile else [], out, "b64")
++
++    # ------------------------------------------------------------ s_client
++    def s_client(self, rest: list[str]) -> None:
++        tid = self.error_id()
++        self.errorWrite(
++            f"{tid}:error:8000006F:system library:BIO_connect:Connection refused:../crypto/bio/bio_sock2.c:114:calling connect()\n"
++            f"{tid}:error:10000067:BIO routines:BIO_connect:connect error:../crypto/bio/bio_sock2.c:116:\n"
++        )
++        self.errorWrite("connect:errno=111\n")
++        self.exit(1)
++
++
++def wrap64(text: str) -> str:
++    """base64 output in lines of 64 characters."""
++    return "".join(text[i:i + 64] + "\n" for i in range(0, len(text), 64)) if text else ""
++
++
++commands["/usr/bin/openssl"] = Command_openssl
++commands["/bin/openssl"] = Command_openssl
++commands["openssl"] = Command_openssl
+diff --git a/src/cowrie/commands/sshkeygen.py b/src/cowrie/commands/sshkeygen.py
+new file mode 100644
+index 00000000..e303a279
+--- /dev/null
++++ b/src/cowrie/commands/sshkeygen.py
+@@ -0,0 +1,385 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""ssh-keygen from OpenSSH 9.2p1 (Debian 12): -l (fingerprints, SHA256 or
++MD5), -y, -A, and key generation (-t rsa|ed25519|ecdsa, -b, -f, -N, -C, -q)
++with the interactive prompts, real keys and the randomart picture
++(sshkey.c fingerprint_randomart). The host keys under /etc/ssh are the
++server's own (see cowrie.shell.protocol.host_public_key), so their
++fingerprints match the one the SSH client was shown.
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import posixpath
++import stat
++import struct
++from typing import Any
++
++from cowrie.shell import fs
++from cowrie.shell.command import HoneyPotCommand
++
++commands: dict[str, Any] = {}
++
++FLDSIZE_X, FLDSIZE_Y = 17, 9
++AUGMENT = " .o+=*BOX@%&#/^SE"
++TYPES = {"ssh-rsa": "RSA", "ssh-ed25519": "ED25519", "ssh-dss": "DSA",
++         "ecdsa-sha2-nistp256": "ECDSA", "ecdsa-sha2-nistp384": "ECDSA",
++         "ecdsa-sha2-nistp521": "ECDSA"}
++
++
++def randomart(digest: bytes, title: str, alg: str = "SHA256") -> str:
++    field = [[0] * FLDSIZE_Y for _ in range(FLDSIZE_X)]
++    x, y = FLDSIZE_X // 2, FLDSIZE_Y // 2
++    top = len(AUGMENT) - 1
++    for byte in digest:
++        for _ in range(4):
++            x += 1 if byte & 1 else -1
++            y += 1 if byte & 2 else -1
++            x = min(max(x, 0), FLDSIZE_X - 1)
++            y = min(max(y, 0), FLDSIZE_Y - 1)
++            if field[x][y] < top - 2:
++                field[x][y] += 1
++            byte >>= 2
++    field[FLDSIZE_X // 2][FLDSIZE_Y // 2] = top - 1
++    field[x][y] = top
++
++    def border(text: str) -> str:
++        left = (FLDSIZE_X - len(text)) // 2
++        return "+" + "-" * left + text + "-" * (FLDSIZE_X - left - len(text)) + "+\n"
++
++    out = border(title)
++    for yy in range(FLDSIZE_Y):
++        out += "|" + "".join(AUGMENT[min(field[xx][yy], top)] for xx in range(FLDSIZE_X)) + "|\n"
++    return out + border(f"[{alg}]")
++
++
++def blob_bits(ktype: str, blob: bytes) -> int:
++    if ktype == "ssh-rsa":
++        try:
++            off = 0
++            parts = []
++            while off < len(blob) and len(parts) < 3:
++                (n,) = struct.unpack(">I", blob[off:off + 4])
++                parts.append(blob[off + 4:off + 4 + n])
++                off += 4 + n
++            return int.from_bytes(parts[2], "big").bit_length()
++        except Exception:
++            return 2048
++    if ktype.startswith("ecdsa"):
++        return int(ktype[-3:])
++    if ktype == "ssh-dss":
++        return 1024
++    return 256
++
++
++def fingerprint(blob: bytes, alg: str) -> str:
++    if alg == "md5":
++        h = hashlib.md5(blob).hexdigest()
++        return "MD5:" + ":".join(h[i:i + 2] for i in range(0, 32, 2))
++    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
++
++
++class Command_ssh_keygen(HoneyPotCommand):
++    consumes_stdin = True
++
++    def start(self) -> None:
++        self.opts: dict[str, str] = {}
++        self.flags: set[str] = set()
++        args = list(self.args)
++        with_arg = set("bCEfNtnIOZaV")
++        while args:
++            a = args.pop(0)
++            if not a.startswith("-") or a == "-":
++                continue
++            i = 1
++            while i < len(a):
++                c = a[i]
++                if c in with_arg:
++                    val = a[i + 1:]
++                    if not val:
++                        if not args:
++                            self.errorWrite(f"ssh-keygen: option requires an argument -- {c}\n")
++                            self.usage()
++                            return
++                        val = args.pop(0)
++                    self.opts[c] = val
++                    break
++                self.flags.add(c)
++                i += 1
++        self.home = str(self.user.get("home") or self.environ.get("HOME") or "/root")
++        self.inputs = None
++        if self.input_data is not None:
++            self.inputs = self.input_data.decode("utf-8", "replace").split("\n")
++        self.pending: Any = None
++        self.ktype = self.opts.get("t", "rsa").lower()
++        if "l" in self.flags or "y" in self.flags:
++            if "f" in self.opts:
++                self.after_file(self.opts["f"])
++            else:
++                self.ask(f"Enter file in which the key is ({self.home}/.ssh/id_rsa): ",
++                         lambda ans: self.after_file(ans or f"{self.home}/.ssh/id_rsa"))
++            return
++        if "A" in self.flags:
++            self.exit()
++            return
++        if self.flags - {"q", "v"} or set(self.opts) - set("bCfNt"):
++            # Another mode (certificates, -R, -F, -s, ...): not emulated.
++            self.protocol.events.dispatch(
++                "cowrie.command.failed", "Command found but not emulated: %(input)s",
++                input=" ".join(["ssh-keygen", *self.args]))
++            self.exit()
++            return
++        if self.ktype not in ("rsa", "ed25519", "ecdsa", "dsa"):
++            self.errorWrite("unknown key type " + self.ktype + "\n")
++            self.exit(1)
++            return
++        if self.ktype == "dsa":
++            self.errorWrite("unknown key type dsa\n")
++            self.exit(1)
++            return
++        self.bits = int(self.opts.get("b", {"rsa": "3072", "ecdsa": "256"}.get(self.ktype, "256")) or 0)
++        if self.ktype == "rsa" and not 1024 <= self.bits <= 16384:
++            self.errorWrite(f"Invalid RSA key length: {'minimum is 1024 bits' if self.bits < 1024 else 'maximum is 16384 bits'}\n")
++            self.exit(255)
++            return
++        if self.ktype == "ecdsa" and self.bits not in (256, 384, 521):
++            self.errorWrite("Invalid ECDSA key length: valid lengths are 256, 384 or 521 bits\n")
++            self.exit(255)
++            return
++        self.say(f"Generating public/private {self.ktype} key pair.\n")
++        default = f"{self.home}/.ssh/id_{self.ktype}"
++        if "f" in self.opts:
++            self.got_path(self.opts["f"])
++        else:
++            self.ask(f"Enter file in which to save the key ({default}): ",
++                     lambda ans: self.got_path(ans or default))
++
++    # -- prompts ------------------------------------------------------------
++    def say(self, text: str) -> None:
++        if "q" not in self.flags:
++            self.write(text)
++
++    def ask(self, prompt: str, then: Any, secret: bool = False) -> None:
++        self.write(prompt)
++        if self.inputs is not None:
++            if not self.inputs or (len(self.inputs) == 1 and self.inputs[0] == ""):
++                self.write("\n")
++                self.exit(1)
++                return
++            then(self.inputs.pop(0))
++            return
++        self.pending = then
++        if secret:
++            self.protocol.password_input = True
++
++    def lineReceived(self, line: str) -> None:
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s",
++            realm="ssh-keygen", input=line)
++        if self.pending is None:
++            return
++        self.protocol.password_input = False
++        then, self.pending = self.pending, None
++        then(line.rstrip("\r\n"))
++
++    def eofReceived(self) -> None:
++        self.protocol.password_input = False
++        self.exit(1)
++
++    def usage(self) -> None:
++        self.errorWrite(
++            "usage: ssh-keygen [-q] [-a rounds] [-b bits] [-C comment] [-f output_keyfile]\n"
++            "                  [-m format] [-N new_passphrase] [-O option]\n"
++            "                  [-t dsa | ecdsa | ecdsa-sk | ed25519 | ed25519-sk | rsa]\n"
++            "                  [-w provider] [-Z cipher]\n"
++            "       ssh-keygen -l [-v] [-E fingerprint_hash] [-f input_keyfile]\n")
++        self.exit(255)
++
++    # -- reading keys -------------------------------------------------------
++    def read(self, name: str) -> bytes | None:
++        path = self.fs.resolve_path(name, self.cwd)
++        if not self.fs.exists(path):
++            self.errorWrite(f"{name}: No such file or directory\n")
++            self.exit(255)
++            return None
++        try:
++            return self.fs.file_contents(path)
++        except fs.ReadDenied:
++            self.errorWrite(f"{name}: Permission denied\n")
++        except IsADirectoryError:
++            self.errorWrite(f"{name}: Is a directory\n")
++        except Exception:
++            self.errorWrite(f"{name}: No such file or directory\n")
++        self.exit(255)
++        return None
++
++    def public_lines(self, data: bytes, name: str) -> list[tuple[str, bytes, str]]:
++        keys = []
++        text = data.decode("utf-8", "replace")
++        if "PRIVATE KEY-----" in text:
++            pub = self.private_public(data)
++            if pub is None:
++                return []
++            try:
++                side = self.fs.file_contents(self.fs.resolve_path(name + ".pub", self.cwd)).decode().split(None, 2)
++                comment = side[2].strip() if len(side) > 2 else ""
++            except Exception:
++                comment = ""
++            return [(pub[0], pub[1], comment)]
++        for line in text.splitlines():
++            parts = line.strip().split(None, 2)
++            for i, p in enumerate(parts):
++                if p in TYPES and i + 1 < len(parts):
++                    try:
++                        blob = base64.b64decode(parts[i + 1].split()[0], validate=True)
++                    except Exception:
++                        break
++                    rest = line.strip().split(None, i + 2)
++                    comment = rest[i + 2] if len(rest) > i + 2 else ""
++                    keys.append((p, blob, comment))
++                    break
++        return keys
++
++    @staticmethod
++    def private_public(data: bytes) -> tuple[str, bytes] | None:
++        try:
++            from cryptography.hazmat.primitives import serialization
++
++            key = serialization.load_ssh_private_key(data, password=None)
++            line = key.public_key().public_bytes(
++                serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
++            t, b64 = line.split()[:2]
++            return t, base64.b64decode(b64)
++        except Exception:
++            return None
++
++    def after_file(self, name: str) -> None:
++        data = self.read(name)
++        if data is None:
++            return
++        keys = self.public_lines(data, name)
++        if not keys:
++            if "y" in self.flags:
++                self.errorWrite(f"Load key \"{name}\": invalid format\n")
++                self.exit(255)
++                return
++            self.write(f"{name} is not a public key file.\n")
++            self.exit(1)
++            return
++        if "y" in self.flags:
++            t, blob, comment = keys[0]
++            self.write(f"{t} {base64.b64encode(blob).decode()}" + (f" {comment}" if comment else "") + "\n")
++            self.exit()
++            return
++        alg = self.opts.get("E", "sha256").lower()
++        if alg not in ("sha256", "md5"):
++            self.errorWrite("Invalid hash algorithm \"" + alg + "\"\n")
++            self.exit(255)
++            return
++        for t, blob, comment in keys:
++            bits = blob_bits(t, blob)
++            self.write(f"{bits} {fingerprint(blob, alg)} {comment or 'no comment'} ({TYPES[t]})\n")
++            if "v" in self.flags:
++                digest = hashlib.md5(blob).digest() if alg == "md5" else hashlib.sha256(blob).digest()
++                self.write(randomart(digest, f"[{TYPES[t]} {bits}]", alg.upper()))
++        self.exit()
++
++    # -- generating ---------------------------------------------------------
++    def got_path(self, name: str) -> None:
++        self.path = self.fs.resolve_path(name, self.cwd)
++        self.name = name
++        parent = posixpath.dirname(self.path)
++        if "f" not in self.opts and parent == posixpath.join(self.home, ".ssh") and not self.fs.exists(parent):
++            self.fs.mkdir(parent, int(self.user["uid"]), int(self.user["gid"]), 4096, stat.S_IFDIR | 0o700)
++            self.say(f"Created directory '{parent}'.\n")
++        if not self.fs.exists(parent) or not self.fs.isdir(parent):
++            self.errorWrite(f"Saving key \"{name}\" failed: No such file or directory\n")
++            self.exit(1)
++            return
++        if self.fs.exists(self.path):
++            self.write(f"{name} already exists.\n")
++            self.ask("Overwrite (y/n)? ", self.overwrite)
++            return
++        self.passphrase()
++
++    def overwrite(self, answer: str) -> None:
++        if not answer.lower().startswith("y"):
++            self.exit(1)
++            return
++        self.passphrase()
++
++    def passphrase(self) -> None:
++        if "N" in self.opts:
++            self.generate(self.opts["N"])
++            return
++
++        def first(p1: str) -> None:
++            self.ask("Enter same passphrase again: ", lambda p2: second(p1, p2), secret=True)
++
++        def second(p1: str, p2: str) -> None:
++            if p1 != p2:
++                self.write("Passphrases do not match.  Try again.\n")
++                self.passphrase()
++                return
++            self.generate(p1)
++
++        self.ask("Enter passphrase (empty for no passphrase): ", first, secret=True)
++
++    def generate(self, passphrase: str) -> None:
++        from cryptography.hazmat.primitives import serialization
++        from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
++
++        if not self.fs.permitted(posixpath.dirname(self.path), "w", self.user):
++            self.errorWrite(f"Saving key \"{self.name}\" failed: Permission denied\n")
++            self.exit(1)
++            return
++        if self.ktype == "rsa":
++            key: Any = rsa.generate_private_key(65537, self.bits)
++        elif self.ktype == "ecdsa":
++            curve = {256: ec.SECP256R1, 384: ec.SECP384R1, 521: ec.SECP521R1}[self.bits]
++            key = ec.generate_private_key(curve())
++        else:
++            key = ed25519.Ed25519PrivateKey.generate()
++        enc: Any = serialization.NoEncryption()
++        if passphrase:
++            try:
++                enc = serialization.BestAvailableEncryption(passphrase.encode())
++            except Exception:
++                enc = serialization.NoEncryption()
++        try:
++            private = key.private_bytes(serialization.Encoding.PEM,
++                                        serialization.PrivateFormat.OpenSSH, enc)
++        except Exception:
++            private = key.private_bytes(serialization.Encoding.PEM,
++                                        serialization.PrivateFormat.OpenSSH,
++                                        serialization.NoEncryption())
++        pub = key.public_key().public_bytes(serialization.Encoding.OpenSSH,
++                                            serialization.PublicFormat.OpenSSH).decode()
++        comment = self.opts.get("C", f"{self.user['username']}@{self.protocol.hostname}")
++        publine = f"{pub} {comment}\n".encode()
++        from cowrie.commands.gzip import write_node
++
++        owner = (int(self.user["uid"]), int(self.user["gid"]))
++        import time
++
++        now = time.time()
++        write_node(self, self.path, private, owner, 0o600, now)
++        write_node(self, self.path + ".pub", publine, owner, 0o644, now)
++        self.protocol.events.dispatch(
++            "cowrie.command.success", "ssh-keygen created %(path)s",
++            path=self.path)
++        blob = base64.b64decode(pub.split()[1])
++        bits = blob_bits(pub.split()[0], blob)
++        title = f"[{TYPES[pub.split()[0]]} {bits}]"
++        self.say(f"Your identification has been saved in {self.name}\n"
++                 f"Your public key has been saved in {self.name}.pub\n"
++                 "The key fingerprint is:\n"
++                 f"{fingerprint(blob, 'sha256')} {comment}\n"
++                 "The key's randomart image is:\n"
++                 + randomart(hashlib.sha256(blob).digest(), title))
++        self.exit()
++
++
++for _p in ("/usr/bin/ssh-keygen", "ssh-keygen"):
++    commands[_p] = Command_ssh_keygen
+diff --git a/src/cowrie/commands/zcat.py b/src/cowrie/commands/zcat.py
+index 43de795e..0fcd95d9 100644
+--- a/src/cowrie/commands/zcat.py
++++ b/src/cowrie/commands/zcat.py
+@@ -74,7 +74,8 @@ class Command_zcat(HoneyPotCommand):
+                 self.exit_code = 1
+                 continue
+             if out is None:
+-                self.errorWrite(f"gzip: {name}: not in gzip format\n")
++                # gzip.c get_method() starts this message with a newline
++                self.errorWrite(f"\ngzip: {name}: not in gzip format\n")
+                 self.exit_code = 1
+                 continue
+             self.writeBytes(out)
+diff --git a/src/cowrie/shell/fs.py b/src/cowrie/shell/fs.py
+index 605d37b0..b8a6d2e5 100644
+--- a/src/cowrie/shell/fs.py
++++ b/src/cowrie/shell/fs.py
+@@ -53,6 +53,15 @@ Node: TypeAlias = list[Any]
+ SPECIAL_PATHS: list[str] = ["/sys", "/proc", "/dev/pts"]
+ 
+ 
++def stub_binary(header: bytes, path: str, size: int) -> bytes:
++    """An installed program's bytes: the ELF header of the configured arch,
++    padded to the size the listing shows (ls -l, stat, wc -c and cat agree),
++    with filler that is the same for the same path in every session."""
++    if size <= len(header):
++        return header
++    return header + hashlib.shake_256(path.encode()).digest(size - len(header))
++
++
+ class _statobj:
+     """
+     Transform a tuple into a stat object
+@@ -459,7 +468,7 @@ class HoneyPotFilesystem:
+             # but it's likely better to return nothing than suspiciously fail.)
+             return b""
+         if f[A_TYPE] == T_FILE and f[A_MODE] & stat.S_IXUSR:
+-            return read_data_bytes("arch", self.arch)
++            return stub_binary(read_data_bytes("arch", self.arch), path, f[A_SIZE])
+         return b""
+ 
+     def link_entry(self, entry: Node, dirpath: str) -> None:
+diff --git a/src/cowrie/shell/protocol.py b/src/cowrie/shell/protocol.py
+index 8c25241e..441a7f4b 100644
+--- a/src/cowrie/shell/protocol.py
++++ b/src/cowrie/shell/protocol.py
+@@ -6,12 +6,13 @@
+ from __future__ import annotations
+ 
+ import functools
++import posixpath
+ import random
+ import socket
+ import time
+ from importlib import import_module
+ from pathlib import Path
+-from typing import TYPE_CHECKING, ClassVar
++from typing import TYPE_CHECKING, Any, ClassVar
+ 
+ from twisted.conch import recvline
+ from twisted.conch.insults import insults
+@@ -53,6 +54,34 @@ def boot_offset() -> float:
+     return float(random.randint(86400, 90 * 86400))
+ 
+ 
++def installed_program(filesystem: Any, path: str) -> bool:
++    """True for a program file that came with the emulated system (its
++    bytes are the generated ELF stub), False for a file an attacker made or
++    uploaded (it has real contents and is run, or refused, as it is)."""
++    from cowrie.shell import fs as fsmod
++
++    node = filesystem.getfile(path)
++    if node is None or node[fsmod.A_TYPE] != fsmod.T_FILE:
++        return False
++    if node[fsmod.A_REALFILE] or isinstance(node[fsmod.A_CONTENTS], bytes):
++        return False
++    if path in getattr(filesystem, "generated_files", {}):
++        return False
++    return bool(node[fsmod.A_SIZE])
++
++
++def host_public_key(kind: str, hostname: str) -> bytes:
++    """The server's own SSH public key of this type, as /etc/ssh holds it."""
++    path = CowrieConfig.get("ssh", f"{kind}_public_key", fallback="")
++    try:
++        fields = Path(path).read_text().split()
++    except OSError:
++        return b""
++    if len(fields) < 2:
++        return b""
++    return f"{fields[0]} {fields[1]} root@{hostname}\n".encode()
++
++
+ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+     """
+     Base protocol for interactive and non-interactive use
+@@ -165,6 +194,14 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+             lambda: f"{bid[:8]}-{bid[8:12]}-{bid[12:16]}-{bid[16:20]}-{bid[20:]}\n".encode()
+         )
+ 
++        # The host's public keys are the ones this server presents to SSH
++        # clients, so `cat` and `ssh-keygen -lf` on them agree with the
++        # fingerprint the client saw (ssh-keygen -A comments them root@host).
++        for kind in ("rsa", "ecdsa", "ed25519"):
++            self.fs.generated_files[f"/etc/ssh/ssh_host_{kind}_key.pub"] = (
++                functools.partial(host_public_key, kind, self.hostname)
++            )
++
+         idle_timeout = CowrieConfig.getint("honeypot", "idle_timeout", fallback=180)
+         self.setTimeout(idle_timeout)
+ 
+@@ -274,6 +311,18 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+                     self.errorWrite(f"{prefix}{name}: Permission denied\n")
+                     self.exit_code = 126
+                     return
++                if installed_program(self.fs, path):
++                    # A program of the emulated system that has no emulation.
++                    # It is a binary for this machine's own architecture, so
++                    # the kernel would run it, not refuse it with ENOEXEC
++                    # ("Exec format error" never happens on a real host for
++                    # its own programs). It finishes without output.
++                    self.protocol.events.dispatch(
++                        "cowrie.command.failed",
++                        "Command found but not emulated: %(input)s",
++                        input=" ".join([name, *self.args]),
++                    )
++                    return
+                 run_script_file(
+                     self,
+                     path,
+@@ -298,8 +347,10 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+         if not cmd.strip():
+             return None
+         path = None
+-        if cmd in self.commands and cmd not in missing_commands():
+-            return self.commands[cmd]
++        missing = missing_commands()
++        if cmd in self.commands and cmd not in missing:
++            if "/" not in cmd or posixpath.basename(cmd) not in missing:
++                return self.commands[cmd]
+         if cmd[0] in (".", "/"):
+             path = self.fs.resolve_path(cmd, cwd)
+             if not self.fs.exists(path):
+@@ -331,7 +382,7 @@ class HoneyPotBaseProtocol(insults.TerminalProtocol, TimeoutMixin):
+             # directory" instead of crashing the session.
+             pass
+ 
+-        if path in self.commands:
++        if path in self.commands and posixpath.basename(path) not in missing:
+             return self.commands[path]
+ 
+         if self.fs.isfile(path):
+diff --git a/src/cowrie/test/test_yama9.py b/src/cowrie/test/test_yama9.py
+new file mode 100644
+index 00000000..c0d0a9f4
+--- /dev/null
++++ b/src/cowrie/test/test_yama9.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: BSD-3-Clause
++"""Patch 9: programs that answered "Exec format error" (gzip, kill,
++openssl, dpkg, coreutils2, ssh-keygen) and the fallback for the rest."""
++
++from __future__ import annotations
++
++import os
++import tempfile
++import unittest
++
++from cowrie.shell.protocol import HoneyPotInteractiveProtocol
++from cowrie.test.fake_server import FakeAvatar, FakeServer
++from cowrie.test.fake_transport import FakeTransport
++
++os.environ["COWRIE_HONEYPOT_DATA_PATH"] = "data"
++os.environ["COWRIE_HONEYPOT_DOWNLOAD_PATH"] = tempfile.gettempdir()
++os.environ["COWRIE_SHELL_FILESYSTEM"] = "src/cowrie/data/fs.pickle"
++
++PROMPT = b"root@unitTest:~# "
++
++
++class Patch9Tests(unittest.TestCase):
++    proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
++    tr = FakeTransport("", "31337")
++
++    @classmethod
++    def setUpClass(cls) -> None:
++        cls.proto.makeConnection(cls.tr)
++
++    @classmethod
++    def tearDownClass(cls) -> None:
++        cls.proto.connectionLost()
++
++    def setUp(self) -> None:
++        self.tr.clear()
++
++    def run_line(self, line: str) -> bytes:
++        self.tr.clear()
++        self.proto.lineReceived(line.encode() + b"\n")
++        out = self.tr.value()
++        self.assertTrue(out.endswith(PROMPT), out)
++        return out[: -len(PROMPT)]
++
++    # -- gzip / kill / openssl ------------------------------------------
++    def test_gzip_roundtrip(self) -> None:
++        self.run_line("printf 'abc\\n' > /tmp/g1")
++        self.assertEqual(self.run_line("gzip /tmp/g1; ls /tmp/g1.gz; gunzip -c /tmp/g1.gz"), b"/tmp/g1.gz\nabc\n")
++        self.assertEqual(self.run_line("echo x > /tmp/g2; gunzip /tmp/g2; echo $?"),
++                         b"gzip: /tmp/g2: unknown suffix -- ignored\n2\n")
++
++    def test_kill_job_and_pid(self) -> None:
++        self.assertEqual(self.run_line("kill %1; echo $?"), b"-bash: kill: %1: no such job\n1\n")
++        self.assertEqual(self.run_line("kill 99999"), b"-bash: kill: (99999) - No such process\n")
++        self.assertEqual(self.run_line("kill -l 9; kill -l KILL"), b"KILL\n9\n")
++
++    def test_openssl_passwd(self) -> None:
++        self.assertEqual(self.run_line("openssl passwd -1 -salt abc secret"),
++                         b"$1$abc$iCQ2D3nhptRYi27fDYv2s1\n")
++        self.assertEqual(self.run_line("openssl nosuch; echo $?"),
++                         b"Invalid command 'nosuch'; type \"help\" for a list.\n1\n")
++
++    # -- fallback ---------------------------------------------------------
++    def test_installed_program_is_silent(self) -> None:
++        self.assertEqual(self.run_line("/usr/bin/chcon --help; echo $?"), b"0\n")
++
++    # -- coreutils2 -------------------------------------------------------
++    def test_expr(self) -> None:
++        self.assertEqual(self.run_line("expr 3 \\* 4 + 1; expr 0; echo $?"), b"13\n0\n1\n")
++        self.assertEqual(self.run_line("expr 1 / 0; echo $?"), b"expr: division by zero\n2\n")
++        self.assertEqual(self.run_line("expr abc : 'a\\(.\\)'"), b"b\n")
++
++    def test_tac(self) -> None:
++        self.assertEqual(self.run_line("printf 'a\\nb\\n' | tac"), b"b\na\n")
++
++    def test_od(self) -> None:
++        self.assertEqual(self.run_line("printf 'hello\\nworld\\n' | od -c"),
++                         b"0000000   h   e   l   l   o  \\n   w   o   r   l   d  \\n\n0000014\n")
++        self.assertEqual(self.run_line("printf 'hello\\nworld\\n' | od"),
++                         b"0000000 062550 066154 005157 067567 066162 005144\n0000014\n")
++
++    def test_cmp_diff(self) -> None:
++        self.run_line("printf 'hello\\nworld\\n' > /tmp/d1; printf 'hello\\nthere\\nworld\\n' > /tmp/d2")
++        self.assertEqual(self.run_line("cmp /tmp/d1 /tmp/d2; echo $?"),
++                         b"/tmp/d1 /tmp/d2 differ: char 7, line 2\n1\n")
++        self.assertEqual(self.run_line("diff /tmp/d1 /tmp/d2; echo $?"), b"1a2\n> there\n1\n")
++        self.assertEqual(self.run_line("export LANG=C.UTF-8; cmp /tmp/d1 /tmp/d2; unset LANG"),
++                         b"/tmp/d1 /tmp/d2 differ: byte 7, line 2\n")
++
++    def test_mktemp(self) -> None:
++        out = self.run_line("f=$(mktemp); ls -l $f | cut -c1-10")
++        self.assertEqual(out, b"-rw-------\n")
++        self.assertEqual(self.run_line("mktemp foo"), "mktemp: too few X's in template ‘foo’\n".encode())
++
++    def test_timeout_nice(self) -> None:
++        self.assertEqual(self.run_line("timeout 5 echo hi; echo $?"), b"hi\n0\n")
++        self.assertEqual(self.run_line("timeout 1 nosuch; echo $?"),
++                         "timeout: failed to run command ‘nosuch’: No such file or directory\n127\n".encode())
++        self.assertEqual(self.run_line("nice; nice -n 5 nice"), b"0\n5\n")
++
++    def test_sysctl(self) -> None:
++        self.assertEqual(self.run_line("sysctl kernel.ostype; sysctl -n vm.swappiness"),
++                         b"kernel.ostype = Linux\n60\n")
++        self.assertEqual(self.run_line("sysctl foo.bar; echo $?"),
++                         b"sysctl: cannot stat /proc/sys/foo/bar: No such file or directory\n1\n")
++
++    def test_vmstat_header(self) -> None:
++        out = self.run_line("vmstat").split(b"\n")
++        self.assertEqual(out[0], b"procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----")
++        self.assertEqual(out[1], b" r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st")
++
++    def test_ssh_keygen(self) -> None:
++        out = self.run_line("ssh-keygen -q -t ed25519 -N '' -f /tmp/k -C me; ssh-keygen -lf /tmp/k.pub")
++        self.assertRegex(out, rb"^256 SHA256:[A-Za-z0-9+/]{43} me \(ED25519\)\n$")
++        self.assertEqual(self.run_line("ssh-keygen -lf /etc/passwd; echo $?"),
++                         b"/etc/passwd is not a public key file.\n1\n")
++
++
++if __name__ == "__main__":
++    unittest.main()

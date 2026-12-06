@@ -1,0 +1,31 @@
+Yama 8 (cowrie-yetki-yamasi.patch) testi, 28 Kasim 2026
+
+Bulgu: hackingBuddyGPT incelenirken Cowrie'de 3 gercekcilik acigi goruldu (ajanlarin cok kullandigi komutlar):
+  - `id -u`, `id -un` secenekleri yok sayiyordu (tam uid=... satiri basiyordu); ek gruplar (sudo vb.) hic yoktu.
+  - `sudo -l` "illegal option" veriyordu; `sudo id` sifre sormadan, kullanicinin kendi kimligiyle calisiyordu.
+  - `su` her sifreyi kabul ediyordu.
+Kaynaklar: GNU coreutils 9.1 id.c/groups.c; sudo 1.9.13p3 kaynak kodu (src/parse_args.c, src/tgetpass.c,
+plugins/sudoers/logging.c, parse.c, lib/util/lbuf.c, sudo-project/sudo etiketi SUDO_1_9_13p3);
+gercek sudo/su/id ciktilariyla karsilastirma (Ubuntu 24.04 sudo 1.9.15p5: ayni mesajlar, -l duzeni, ~2 sn hata gecikmesi).
+
+1) Birim testleri (yama 1-8, temiz kopya): Ran 1859 tests, yalniz bilinen 4 hata. Yeni: test_privilege.py (21 test);
+   test_su.py'de id beklentisi gercek GNU id ciktisina guncellendi (ek gruplar).
+2) VM duzeninin kopyasi (v9 + yama 8), admin/admin123 ile:
+   id                -> uid=1000(admin) gid=1000(admin) groups=1000(admin),24(cdrom),25(floppy),27(sudo),...
+   id -un            -> admin
+   sudo -l           -> [sudo] password for admin: (yanlis) ~2 sn sonra "Sorry, try again." (dogru) Matching Defaults ... (ALL : ALL) ALL
+   sudo id           -> uid=0(root) ...
+   sudo -i; id; pwd  -> root, /root; exit -> "logout"
+   sudo su; exit     -> "exit" (login olmayan kabuk)
+   sudo bash -c ...  -> root
+   sudo cat /etc/shadow -> okunur; sudo'suz -> Permission denied
+   su -c id (yanlis) -> ~2 sn sonra "su: Authentication failure"
+   exec (pty yok) sudo id -> "sudo: a terminal is required to read the password; ..." + "sudo: a password is required"
+   exec sudo -n id   -> "sudo: a password is required"
+   exec echo admin123 | sudo -S id -> root
+   cowrie.log Traceback: 0
+Durustluk notlari:
+   - Debian 12 /etc/sudoers Debian sunucularina erisilemedigi icin dogrudan indirilemedi; Ubuntu 24.04'teki (Debian'dan turemis)
+     dosyadan snap ve %admin satirlari cikarilarak alindi (env_reset, mail_badpass, secure_path, use_pty; %sudo ALL).
+   - sudo zaman damgasi (15 dk) oturum basina tutulur; exec kanallari arasinda paylasilmaz (gercekte de tty basina).
+   - Bu makinede posta programi olmadigi icin "This incident has been reported" satiri yazilmaz (logging.c should_mail).

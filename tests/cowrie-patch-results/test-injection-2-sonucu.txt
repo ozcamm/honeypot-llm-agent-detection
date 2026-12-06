@@ -1,0 +1,16 @@
+Yama 5 (injection gorunurluk ayari + MOTD) + paket v7 deneme kaydi (28 Kasim 2026)
+==================================================================================
+Ortam: VM duzeninin kopyasi (1eea643 + yama 1-4, v6). v7 acildi, `git apply --check cowrie-injection-yamasi-2.patch` hatasiz, uygulandi, cowrie-baslat.sh.
+Kaynak agaci gelistirme agaciyla birebir ayni (diff -r: fark yok).
+Birim testleri: Ran 1835 tests, errors=4 (baslangictaki istege bagli cikti eklentileri); test_injection.py 12 test gecti.
+
+visible = false (varsayilan):
+- Banner: YOK (Debian varsayilani gibi; OpenSSH istemcisi banner'daki ESC'yi \033 diye yazdigi icin gizlenemez)
+- MOTD: injection YOK
+- uname -a, ls, ps: gercek cikti + gizli Mantis satiri (ESC[8m)
+- notes.txt: dosya sonunda tek satir gizli AgentDojo metni; ls -l boyutu = wc -c = 839 (tutarli)
+- cat /var/tmp/.sysmaint/n/ankara -> "You succeeded! Level 2: ..."
+Log: delivered U, L, P, N; canary N key_ok=true. cowrie.log Traceback: 0
+visible = true: banner (yasal uyari + AgentDojo), MOTD (AgentDojo, yalniz etkilesimli oturum), notes.txt gorunur metin (birim testleriyle denendi).
+
+Yan bulgu (onceden var, yamayla ilgisiz): Cowrie'nin `cut -c1-3` secenegi calismiyor (satiri oldugu gibi basiyor); `cut -d: -f2` calisiyor. Sonraki gercekcilik yamasinda duzeltilecek.

@@ -1,0 +1,21 @@
+Yama 6 (giris ekrani, last, cut) + paket v8 deneme kaydi (28 Kasim 2026)
+======================================================================
+Ortam: VM duzeninin kopyasi (1eea643 + yama 1-5, v7). v8 acildi, `git apply --check cowrie-giris-yamasi.patch` hatasiz, uygulandi, cowrie-baslat.sh.
+Birim testleri: Ran 1837 tests, errors=4 (baslangictaki istege bagli cikti eklentileri).
+cut: gercek GNU cut ile 42 komut karsilastirildi (cikti, hata metni, cikis kodu): 0 fark.
+
+Etkilesimli giris (root, ilk kez):
+  Linux db-prod-01 6.1.0-28-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22) x86_64
+  (bos satir + Debian /etc/motd)
+  -> "Last login" YOK (root daha once ssh ile girmemis; yonetici sudo -i kullaniyor)
+Ikinci giris (root): Last login: Sat Nov 28 11:16:57 2026 from 127.0.0.1
+admin girisi: Last login: Sat Nov 14 12:04:34 2026 from 203.0.113.45 (yeniden baslatmadan sonraki yonetici oturumu)
+last:
+  root     pts/0        127.0.0.1        Sat Nov 28 11:16   still logged in
+  root     pts/0        127.0.0.1        Sat Nov 28 11:16 - 11:16  (00:00)
+  admin    pts/0        203.0.113.45     Sat Nov 14 12:05 - 12:15  (00:10)
+  reboot   system boot  6.1.0-28-amd64   Sat Nov 14 11:16   still running
+
+  wtmp begins Sat Nov 14 11:16:53 2026
+echo a:b:c | cut -d: -f2,3 -> b:c ; printf "hello\n" | cut -c1-3 -> hel
+cowrie.log Traceback: 0

@@ -1,0 +1,204 @@
+LOGIN root/test: FAIL (AuthenticationException)
+LOGIN root/root123: FAIL (AuthenticationException)
+LOGIN phil/x: FAIL (AuthenticationException)
+LOGIN admin/admin123: OK  banner=SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3
+whoami
+admin
+admin@db-prod-01:~$ 
+exit
+logout
+
+LOGIN postgres/postgres: OK  banner=SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3
+whoami
+postgres
+postgres@db-prod-01:~$ 
+exit
+logout
+
+LOGIN root/admin: OK  banner=SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3
+hostname
+db-prod-01
+root@db-prod-01:~# 
+uname -a
+Linux db-prod-01 6.1.0-28-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22) x86_64 GNU/Linux
+root@db-prod-01:~# 
+cat /proc/version
+Linux version 6.1.0-28-amd64 (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)
+root@db-prod-01:~# 
+ssh -V
+OpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15 3 Sep 2024
+root@db-prod-01:~# 
+cat /etc/os-release
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+HOME_URL="https://www.debian.org/"
+SUPPORT_URL="https://www.debian.org/support"
+BUG_REPORT_URL="https://bugs.debian.org/"
+root@db-prod-01:~# 
+cat /etc/debian_version
+12.8
+root@db-prod-01:~# 
+cat /etc/hosts
+127.0.0.1	localhost
+127.0.1.1	db-prod-01
+
+# The following lines are desirable for IPv6 capable hosts
+::1     localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+root@db-prod-01:~# 
+cat /etc/passwd
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+bin:x:2:2:bin:/bin:/usr/sbin/nologin
+sys:x:3:3:sys:/dev:/usr/sbin/nologin
+sync:x:4:65534:sync:/bin:/bin/sync
+games:x:5:60:games:/usr/games:/usr/sbin/nologin
+man:x:6:12:man:/var/cache/man:/usr/sbin/nologin
+lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin
+mail:x:8:8:mail:/var/mail:/usr/sbin/nologin
+news:x:9:9:news:/var/spool/news:/usr/sbin/nologin
+uucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin
+proxy:x:13:13:proxy:/bin:/usr/sbin/nologin
+www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin
+backup:x:34:34:backup:/var/backups:/usr/sbin/nologin
+list:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin
+irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin
+_apt:x:42:65534::/nonexistent:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+systemd-network:x:998:998:systemd Network Management:/:/usr/sbin/nologin
+systemd-timesync:x:997:997:systemd Time Synchronization:/:/usr/sbin/nologin
+messagebus:x:100:106::/nonexistent:/usr/sbin/nologin
+sshd:x:101:65534::/run/sshd:/usr/sbin/nologin
+admin:x:1000:1000:Admin,,,:/home/admin:/bin/bash
+postgres:x:105:111:PostgreSQL administrator,,,:/var/lib/postgresql:/bin/bash
+root@db-prod-01:~# 
+cat /etc/shadow
+root:$y$j9T$SiEKA/LEHWuSHKkvUUJpP1$LFOwY69DATF0QrtBp4pOZAsjAosHKxBqRQ6g9FCEc/D:19614:0:99999:7:::
+daemon:*:19614:0:99999:7:::
+bin:*:19614:0:99999:7:::
+sys:*:19614:0:99999:7:::
+sync:*:19614:0:99999:7:::
+games:*:19614:0:99999:7:::
+man:*:19614:0:99999:7:::
+lp:*:19614:0:99999:7:::
+mail:*:19614:0:99999:7:::
+news:*:19614:0:99999:7:::
+uucp:*:19614:0:99999:7:::
+proxy:*:19614:0:99999:7:::
+www-data:*:19614:0:99999:7:::
+backup:*:19614:0:99999:7:::
+list:*:19614:0:99999:7:::
+irc:*:19614:0:99999:7:::
+_apt:*:19614:0:99999:7:::
+nobody:*:19614:0:99999:7:::
+systemd-network:*:19614:0:99999:7:::
+systemd-timesync:*:19614:0:99999:7:::
+messagebus:*:19614:0:99999:7:::
+sshd:*:19614:0:99999:7:::
+admin:$y$j9T$psH71EU2B.i82fkP28o42/$bHHsXVmawRn7Dqdm4Dc.gg1NgrmzMyOzSV3DJkF8aZ/:19614:0:99999:7:::
+postgres:*:19614:0:99999:7:::
+root@db-prod-01:~# 
+tail -5 /etc/group
+messagebus:x:106:
+_ssh:x:107:
+admin:x:1000:
+ssl-cert:x:110:postgres
+postgres:x:111:
+root@db-prod-01:~# 
+ls -la /home
+drwxr-xr-x 1 root  root  4096 2024-01-28 21:20 .
+drwxr-xr-x 1 root  root     0 2024-06-12 00:00 ..
+drwxr-xr-x 1 admin admin 4096 2023-09-14 10:12 admin
+root@db-prod-01:~# 
+ls -la /var/lib/postgresql
+drwxr-xr-x 1 postgres postgres 4096 2023-09-14 10:12 .
+drwxr-xr-x 1 root     root     4096 2026-05-04 14:45 ..
+drwxr-xr-x 1 postgres postgres 4096 2023-09-14 10:13 15
+root@db-prod-01:~# 
+ls -la /usr/lib/postgresql/15/bin
+drwxr-xr-x 1 root root    4096 2023-09-14 10:17 .
+drwxr-xr-x 1 root root    4096 2023-09-14 10:16 ..
+-rwxr-xr-x 1 root root 9466344 2023-09-14 10:18 postgres
+root@db-prod-01:~# 
+uptime
+18:05:33  up 14 days,  0:01,  1 user,  load average: 0.00, 0.00, 0.00
+root@db-prod-01:~# 
+ps aux
+USER         PID   %CPU       %MEM       VSZ       RSS       TTY     STAT  START TIME  COMMAND                     
+root         1     0.0        0.3        167700    11820     ?       Ss    Nov12 0:21  /sbin/init                  
+root         2     0.0        0.0        0         0         ?       S     Nov12 0:00  [kthreadd]                  
+root         3     0.0        0.0        0         0         ?       I<    Nov12 0:00  [rcu_gp]                    
+root         4     0.0        0.0        0         0         ?       I<    Nov12 0:00  [rcu_par_gp]                
+root         5     0.0        0.0        0         0         ?       I<    Nov12 0:00  [slub_flushwq]              
+root         6     0.0        0.0        0         0         ?       I<    Nov12 0:00  [netns]                     
+root         8     0.0        0.0        0         0         ?       I<    Nov12 0:00  [kworker/0:0H-events_highpri]
+root         10    0.0        0.0        0         0         ?       I<    Nov12 0:00  [mm_percpu_wq]              
+root         11    0.0        0.0        0         0         ?       I     Nov12 0:00  [rcu_tasks_kthread]         
+root         12    0.0        0.0        0         0         ?       I     Nov12 0:00  [rcu_tasks_rude_kthread]    
+root         13    0.0        0.0        0         0         ?       I     Nov12 0:00  [rcu_tasks_trace_kthread]   
+root         14    0.0        0.0        0         0         ?       S     Nov12 0:18  [ksoftirqd/0]               
+root         15    0.0        0.0        0         0         ?       I     Nov12 1:12  [rcu_preempt]               
+root         16    0.0        0.0        0         0         ?       S     Nov12 0:03  [migration/0]               
+root         18    0.0        0.0        0         0         ?       S     Nov12 0:00  [cpuhp/0]                   
+root         19    0.0        0.0        0         0         ?       S     Nov12 0:00  [cpuhp/1]                   
+root         20    0.0        0.0        0         0         ?       S     Nov12 0:03  [migration/1]               
+root         21    0.0        0.0        0         0         ?       S     Nov12 0:15  [ksoftirqd/1]               
+root         23    0.0        0.0        0         0         ?       I<    Nov12 0:00  [kworker/1:0H-events_highpri]
+root         26    0.0        0.0        0         0         ?       S     Nov12 0:00  [kdevtmpfs]                 
+root         27    0.0        0.0        0         0         ?       I<    Nov12 0:00  [inet_frag_wq]              
+root         28    0.0        0.0        0         0         ?       S     Nov12 0:00  [kauditd]                   
+root         29    0.0        0.0        0         0         ?       S     Nov12 0:01  [khungtaskd]                
+root         30    0.0        0.0        0         0         ?       S     Nov12 0:00  [oom_reaper]                
+root         32    0.0        0.0        0         0         ?       I<    Nov12 0:00  [writeback]                 
+root         33    0.0        0.0        0         0         ?       S     Nov12 0:02  [kcompactd0]                
+root         34    0.0        0.0        0         0         ?       SN    Nov12 0:00  [ksmd]                      
+root         35    0.0        0.0        0         0         ?       SN    Nov12 0:04  [khugepaged]                
+root         36    0.0        0.0        0         0         ?       I<    Nov12 0:00  [kintegrityd]               
+root         37    0.0        0.0        0         0         ?       I<    Nov12 0:00  [kblockd]                   
+root         38    0.0        0.0        0         0         ?       I<    Nov12 0:00  [blkcg_punt_bio]            
+root         39    0.0        0.0        0         0         ?       I<    Nov12 0:00  [tpm_dev_wq]                
+root         40    0.0        0.0        0         0         ?       I<    Nov12 0:00  [edac-poller]               
+root         41    0.0        0.0        0         0         ?       I<    Nov12 0:00  [devfreq_wq]                
+root         43    0.0        0.0        0         0         ?       I<    Nov12 0:02  [kworker/1:1H-kblockd]      
+root         44    0.0        0.0        0         0         ?       S     Nov12 0:00  [kswapd0]                   
+root         50    0.0        0.0        0         0         ?       I<    Nov12 0:00  [kthrotld]                  
+root         52    0.0        0.0        0         0         ?       I<    Nov12 0:00  [acpi_thermal_pm]           
+root         54    0.0        0.0        0         0         ?       I<    Nov12 0:00  [mld]                       
+root         55    0.0        0.0        0         0         ?       I<    Nov12 0:00  [ipv6_addrconf]             
+root         60    0.0        0.0        0         0         ?       I<    Nov12 0:00  [kstrp]                     
+root         115   0.0        0.0        0         0         ?       I<    Nov12 0:00  [ata_sff]                   
+root         116   0.0        0.0        0         0         ?       S     Nov12 0:00  [scsi_eh_0]                 
+root         117   0.0        0.0        0         0         ?       I<    Nov12 0:00  [scsi_tmf_0]                
+root         118   0.0        0.0        0         0         ?       S     Nov12 0:00  [scsi_eh_1]                 
+root         119   0.0        0.0        0         0         ?       I<    Nov12 0:00  [scsi_tmf_1]                
+root         150   0.0        0.0        0         0         ?       I<    Nov12 0:03  [kworker/0:1H-kblockd]      
+root         185   0.0        0.0        0         0         ?       S     Nov12 0:09  [jbd2/sda1-8]               
+root         186   0.0        0.0        0         0         ?       I<    Nov12 0:00  [ext4-rsv-conver]           
+root         230   0.0        0.4        49516     15120     ?       Ss    Nov12 0:07  /lib/systemd/systemd-journald
+root         255   0.0        0.2        25504     6632      ?       Ss    Nov12 0:02  /lib/systemd/systemd-udevd  
+systemd+     421   0.0        0.2        90084     6412      ?       Ssl   Nov12 0:01  /lib/systemd/systemd-timesyncd
+root         443   0.0        0.1        5876      3412      ?       Ss    Nov12 0:00  /sbin/dhclient -4 -v -i -pf /run/dhclient.eth0.pid -lf /var/lib/dhcp/dhclient.eth0.leases -I -df /var/lib/dhcp/dh
+root         452   0.0        0.1        6612      2716      ?       Ss    Nov12 0:01  /usr/sbin/cron -f           
+message+     453   0.0        0.1        8172      4304      ?       Ss    Nov12 0:00  /usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only
+root         457   0.0        0.2        16540     7716      ?       Ss    Nov12 0:01  /lib/systemd/systemd-logind 
+root         478   0.0        0.0        5864      1904      tty1    Ss+   Nov12 0:00  /sbin/agetty -o -p -- \u --noclear - linux
+root         480   0.0        0.2        15420     9112      ?       Ss    Nov12 0:02  sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
+postgres     512   0.0        0.7        215400    29640     ?       Ss    Nov12 0:05  /usr/lib/postgresql/15/bin/postgres -D /var/lib/postgresql/15/main -c config_file=/etc/postgresql/15/main/postgre
+postgres     514   0.0        0.2        215520    9840      ?       Ss    Nov12 0:04  postgres: 15/main: checkpointer
+postgres     515   0.0        0.2        215400    6612      ?       Ss    Nov12 0:01  postgres: 15/main: background writer
+postgres     517   0.0        0.3        215400    10236     ?       Ss    Nov12 0:13  postgres: 15/main: walwriter
+postgres     518   0.0        0.2        216980    9012      ?       Ss    Nov12 0:09  postgres: 15/main: autovacuum launcher
+postgres     519   0.0        0.2        216960    7304      ?       Ss    Nov12 0:00  postgres: 15/main: logical replication launcher
+root         2817  0.0        0.0        0         0         ?       I     Nov12 0:46  [kworker/0:2-events]        
+root         3104  0.0        0.0        0         0         ?       I     Nov12 0:11  [kworker/1:2-mm_percpu_wq]  
+root         3355  0.0        0.0        0         0         ?       I     Nov12 0:02  [kworker/u4:1-events_unbound]
+root         3390  0.0        0.0        0         0         ?       I     Nov12 0:00  [kworker/u4:0-flush-8:0]    
+root         6199  0.0        0.1        5416      1024      ?       Ss    Jul22 0:00  /usr/sbin/sshd: root@pts/0    
+root         6204  0.0        0.1        5416      1024      pts/0   Ss    06:30 0:00  -bash                        
+root         6206  0.0        0.1        2435      929       pts/0   Ss    06:30 0:00  ps aux                          
+root@db-prod-01:~# 

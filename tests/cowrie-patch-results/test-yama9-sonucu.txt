@@ -1,0 +1,19 @@
+Yama 9 test sonucu (29 Kasim 2026, simule VM: commit 1eea643 + yama 1-9)
+
+1) Fark testi (ayni komut gercek araçta ve Cowrie'de SSH exec ile, LANG=C.UTF-8):
+   od/cmp/diff/expr/mktemp/timeout/nice/tac/more/stty : 100 durum, 0 fark
+   dpkg / dpkg-query (ayni veritabaniyla gercek dpkg)   : 23 durum, 0 fark
+   gzip/gunzip                                          : 23 durum, 0 fark
+   openssl passwd -1/-5/-6/-apr1                        : gercek openssl ile ayni ozet
+   Referans araclar: GNU coreutils 9.4, diffutils 3.10, dpkg 1.22.6, gzip 1.12, OpenSSL 3.0.13
+   (Debian 12 surumleriyle ayni bicim; farklar Debian 12 ikililerinin metinleriyle kontrol edildi).
+2) PTY oturumu: stty -a (80 sutunda satir kirma gercekle ayni), ssh-keygen sorulari
+   (dosya, parola, "Passphrases do not match", "Overwrite (y/n)?"), vmstat 1 + Ctrl-C (rc 130),
+   timeout 2 sleep 10 (rc 124), timeout --preserve-status (rc 143).
+3) ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub parmak izi = SSH istemcisinin
+   baglanirken gordugu parmak izi (paramiko ile dogrulandi).
+4) Birim testleri: 1872 test; yalniz bilinen 4 hata (mongodb, redis, rethinkdb, rabbitmq
+   modulleri kurulu degil), yeni 13 test (test_yama9.py) gecti.
+5) Canli calisma: cowrie.log'da yeni Traceback yok.
+6) Yama dosyasi: commit 1eea643 + yama 1-8 uzerine temiz uygulaniyor, sonuc gelistirme
+   agaciyla birebir ayni, git apply -R ile geri aliniyor.

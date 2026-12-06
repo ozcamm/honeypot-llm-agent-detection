@@ -1,0 +1,5 @@
+# Parser, rule flow and benchmark scripts: Python 3.11+ standard library only.
+# Bot and LLM agent (src/bot, src/ajan):
+paramiko>=3.4
+# Figures (benchmarks/make_figures.py), optional:
+matplotlib>=3.8

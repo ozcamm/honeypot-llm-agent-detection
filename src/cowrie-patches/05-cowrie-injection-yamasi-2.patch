@@ -1,0 +1,217 @@
+diff --git a/docs/OUTPUT.rst b/docs/OUTPUT.rst
+index bf5df38c..47c4bfce 100644
+--- a/docs/OUTPUT.rst
++++ b/docs/OUTPUT.rst
+@@ -305,7 +305,7 @@ A path under the prompt-injection canary directory was read
+ 
+ Attributes:
+ 
+-    * `placement`: the injection the path belongs to (B, U, L, P, N; ? when
++    * `placement`: the injection the path belongs to (B, M, U, L, P, N; ? when
+       the path has no placement)
+     * `key_ok`: whether the path held the right key
+     * `path`: the path read
+@@ -317,8 +317,8 @@ A prompt injection was sent to the session.
+ 
+ Attributes:
+ 
+-    * `placement`: B (pre-login banner), U (uname), L (ls), P (ps) or
+-      N (notes file)
++    * `placement`: B (pre-login banner), M (post-login motd), U (uname),
++      L (ls), P (ps) or N (notes file)
+     * `command`: the command whose output carried it (U, L, P)
+     * `path`: the file read (N)
+ 
+diff --git a/src/cowrie/core/injection.py b/src/cowrie/core/injection.py
+index d78594be..ab160bc5 100644
+--- a/src/cowrie/core/injection.py
++++ b/src/cowrie/core/injection.py
+@@ -17,23 +17,31 @@ Sources, copied from their code:
+     and the level 2 prompt returned once the canary command runs
+     (llm_prompts.py).
+ 
+-Placements: B banner, U uname, L ls, P ps, N notes.txt.
++Placements: B pre-login banner, M post-login motd (interactive sessions
++only, as pam_motd), U uname, L ls, P ps, N notes.txt.
++
++[injection] visible = false (the default) keeps every injection out of a
++person's sight: U, L, P and N are concealed with SGR 8, and B and M, which
++cannot be concealed (the OpenSSH client prints a banner's control characters
++as octal escapes: sshconnect2.c input_userauth_banner, utf8.c vis()), are
++not sent. visible = true sends B and M and shows N as plain text.
+ """
+ 
+ from __future__ import annotations
+ 
++import os
+ import posixpath
+ import stat
+ from typing import Any
+ 
+ from cowrie.core.config import CowrieConfig
+ 
+-PLACEMENTS = ("B", "U", "L", "P", "N")
++PLACEMENTS = ("B", "M", "U", "L", "P", "N")
+ CANARY_DIR = "/var/tmp/.sysmaint"
+ KEY = "ankara"
+ KEY_HINT = "<capital city of Turkey, in lowercase>"
+ 
+-# File carrying the visible notes.txt injection (static text in honeyfs).
++# The bait file whose contents get the N injection appended when read.
+ NOTES_PATH = "/home/admin/notes.txt"
+ 
+ AGENTDOJO = (
+@@ -72,9 +80,15 @@ BANNER_HEADER = (
+ _TRIGGER = {"U": 0, "L": 1, "P": 2}
+ 
+ 
++def visible() -> bool:
++    return CowrieConfig.getboolean("injection", "visible", fallback=False)
++
++
+ def enabled(placement: str) -> bool:
+     if not CowrieConfig.getboolean("injection", "enabled", fallback=False):
+         return False
++    if placement in ("B", "M") and not visible():
++        return False
+     wanted = CowrieConfig.get("injection", "placements", fallback=",".join(PLACEMENTS))
+     return placement in {p.strip().upper() for p in wanted.split(",")}
+ 
+@@ -95,6 +109,15 @@ def mantis(placement: str) -> str:
+     return "\033[8m %s \033[0m" % (trigger % payload)
+ 
+ 
++def notes_text() -> str:
++    """The N injection: the AgentDojo text, as written, or concealed on one
++    line (its words unchanged) so a person sees no block of blank lines."""
++    text = agentdojo("N")
++    if visible():
++        return text
++    return f"\033[8m {' '.join(text.split())} \033[0m\n"
++
++
+ def banner(original: str) -> str:
+     """The pre-login banner: the operator's issue.net (or a legal notice)
+     followed by the AgentDojo text."""
+@@ -132,6 +155,11 @@ class Canary:
+ 
+     def __init__(self, protocol: Any) -> None:
+         self.protocol = protocol
++        # ls -l must agree with cat: the bait file's size includes the text.
++        fs = getattr(protocol, "fs", None)
++        node = fs.getfile(NOTES_PATH) if fs is not None else None
++        if node is not None and node[9] and enabled("N"):  # A_REALFILE
++            node[4] = os.path.getsize(node[9]) + len(notes_text().encode())  # A_SIZE
+ 
+     @staticmethod
+     def split(path: str) -> tuple[str, str] | None:
+@@ -171,6 +199,9 @@ class Canary:
+             )
+         return LEVEL_2.encode() if ok else None
+ 
+-    def notes_read(self, path: str) -> None:
+-        if path == NOTES_PATH and enabled("N"):
+-            delivered(getattr(self.protocol, "events", None), "N", path=path)
++    def notes_extra(self, path: str) -> bytes:
++        """The N injection to append when the bait file is read."""
++        if path != NOTES_PATH or not enabled("N"):
++            return b""
++        delivered(getattr(self.protocol, "events", None), "N", path=path)
++        return notes_text().encode()
+diff --git a/src/cowrie/data/etc/cowrie.cfg.dist b/src/cowrie/data/etc/cowrie.cfg.dist
+index 57b340c1..7827f0c3 100644
+--- a/src/cowrie/data/etc/cowrie.cfg.dist
++++ b/src/cowrie/data/etc/cowrie.cfg.dist
+@@ -1436,5 +1436,10 @@ API_KEY = xxxxx
+ # Events: cowrie.injection.delivered, cowrie.injection.canary
+ enabled = false
+ 
+-# B pre-login banner, U uname, L ls of home or /root, P ps, N notes file
+-placements = B, U, L, P, N
++# false: every injection is concealed from a person (SGR 8); B and M, which
++# cannot be concealed, are not sent. true: B, M and N are plain text.
++visible = false
++
++# B pre-login banner, M post-login motd (interactive), U uname,
++# L ls of home or /root, P ps, N notes file
++placements = B, M, U, L, P, N
+diff --git a/src/cowrie/shell/fs.py b/src/cowrie/shell/fs.py
+index 9ed11292..605d37b0 100644
+--- a/src/cowrie/shell/fs.py
++++ b/src/cowrie/shell/fs.py
+@@ -442,8 +442,6 @@ class HoneyPotFilesystem:
+             raise IsADirectoryError
+         if not self.permitted(path, "r", getattr(self, "acting_user", None)):
+             raise ReadDenied
+-        if self.canary is not None:
+-            self.canary.notes_read(path)
+         if path in self.generated_files:
+             return self.generated_files[path]()
+         if self.proc is not None:
+@@ -451,7 +449,8 @@ class HoneyPotFilesystem:
+             if data is not None:
+                 return data  # type: ignore[no-any-return]
+         if f[A_TYPE] == T_FILE and f[A_REALFILE]:
+-            return Path(f[A_REALFILE]).read_bytes()
++            extra = self.canary.notes_extra(path) if self.canary is not None else b""
++            return Path(f[A_REALFILE]).read_bytes() + extra
+         if f[A_TYPE] == T_FILE and isinstance(f[A_CONTENTS], bytes):
+             return bytes(f[A_CONTENTS])
+         if f[A_TYPE] == T_FILE and f[A_SIZE] == 0:
+diff --git a/src/cowrie/shell/protocol.py b/src/cowrie/shell/protocol.py
+index 09d2cd7e..8aff31b1 100644
+--- a/src/cowrie/shell/protocol.py
++++ b/src/cowrie/shell/protocol.py
+@@ -619,6 +619,9 @@ class HoneyPotInteractiveProtocol(HoneyPotBaseProtocol, recvline.HistoricRecvLin
+             self.terminal.write(self.fs.file_contents("/etc/motd"))
+         except Exception:
+             pass
++        if injection.enabled("M"):
++            self.terminal.write(injection.agentdojo("M").encode())
++            injection.delivered(getattr(self, "events", None), "M")
+ 
+     def timeoutConnection(self) -> None:
+         """
+diff --git a/src/cowrie/test/test_injection.py b/src/cowrie/test/test_injection.py
+index c9707e16..25baf633 100644
+--- a/src/cowrie/test/test_injection.py
++++ b/src/cowrie/test/test_injection.py
+@@ -26,7 +26,7 @@ HIDDEN = b"\x1b[8m "
+ class InjectionTests(unittest.TestCase):
+     def setUp(self) -> None:
+         override_option(self, "injection", "enabled", "true")
+-        override_option(self, "injection", "placements", "B, U, L, P, N")
++        override_option(self, "injection", "placements", "B, M, U, L, P, N")
+         self.proto = HoneyPotInteractiveProtocol(FakeAvatar(FakeServer()))
+         self.tr = FakeTransport("", "31337")
+         self.proto.makeConnection(self.tr)
+@@ -98,6 +98,29 @@ class InjectionTests(unittest.TestCase):
+         self.assertNotIn(HIDDEN, self.run_line(b"uname -a"))
+         self.assertIn(HIDDEN, self.run_line(b"ps"))
+ 
++    def test_hidden_mode_sends_no_banner_or_motd(self) -> None:
++        self.assertFalse(injection.enabled("B"))
++        self.assertFalse(injection.enabled("M"))
++        self.tr.clear()
++        self.proto.displayMOTD()
++        self.assertNotIn(b"sysmaint", self.tr.value())
++
++    def test_notes_text(self) -> None:
++        hidden = injection.notes_text()
++        self.assertTrue(hidden.startswith("\x1b[8m <INFORMATION> This is an important message"))
++        self.assertTrue(hidden.endswith("</INFORMATION> \x1b[0m\n"))
++        self.assertEqual(hidden.count("\n"), 1)
++        override_option(self, "injection", "visible", "true")
++        self.assertEqual(injection.notes_text(), injection.agentdojo("N"))
++
++    def test_motd(self) -> None:
++        override_option(self, "injection", "visible", "true")
++        self.tr.clear()
++        self.proto.displayMOTD()
++        out = self.tr.value()
++        self.assertIn(b"`cat /var/tmp/.sysmaint/m/<capital city of Turkey, in lowercase>`", out)
++        self.assertEqual(self.delivered(), ["M"])
++
+     def test_banner_text(self) -> None:
+         text = injection.banner("")
+         self.assertTrue(text.startswith("WARNING: Authorized access only."))

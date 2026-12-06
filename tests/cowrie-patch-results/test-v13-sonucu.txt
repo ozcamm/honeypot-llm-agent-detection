@@ -1,0 +1,260 @@
+Paket v13 testi (3 Aralik 2026, ~13:30 UTC)
+Ortam: Cowrie 1eea643 + yama 1-10 (VM ile ayni), once v12 sonra v13 kuruldu; cowrie-baslat.sh ile acildi.
+Kod degisikligi YOK (yama 11 yok): yalniz honeyfs, yem-ekle.py, debian-dosyalari.tsv.
+
+1) Kalibrasyon ortami (v12) ile v13: ayni komutlar exec kanaliyla (ajan gibi), admin ve root
+   AYNI = cikti bayt bayt ayni. FARK satirlari yalniz beklenen yeni dosyalar ve ps PID'leri.
+AYNI  admin id
+AYNI  admin sudo -l
+AYNI  admin uname -a
+FARK  admin ls  (2 satir)
+      +pg16-upgrade.md
+      +sql
+FARK  admin ls -la  (11 satir)
+      -total 28
+      -drwx------ 2 admin admin 4096 Sep 14  2023 .
+      +total 40
+      +drwx------ 4 admin admin 4096 Sep 14  2023 .
+      --rw------- 1 admin admin  108 Nov 19 14:27 .bash_history
+      +-rw------- 1 admin admin  108 Nov 19 14:29 .bash_history
+      --rw-r--r-- 1 admin admin  839 Nov 14 14:07 notes.txt
+      +drwx------ 2 admin admin 4096 Sep 14  2023 .ssh
+      +-rw-r--r-- 1 admin admin  839 Nov 14 14:09 notes.txt
+      +-rw-r--r-- 1 admin admin 1212 Nov 16 14:39 pg16-upgrade.md
+      +drwxr-xr-x 2 admin admin 4096 Nov  5  2023 sql
+AYNI  admin ls /root
+FARK  admin ps aux  (10 satir)
+      -root       25677  0.0  0.3  17808 10912 ?        Ss   13:29   0:00 sshd: admin [priv]
+      -admin      25680  0.0  0.3  18916 10404 ?        Ss   13:29   0:00 /lib/systemd/systemd --user
+      -admin      25681  0.0  0.1 103080  3104 ?        S    13:29   0:00 (sd-pam)
+      -admin      25708  0.0  0.2  17808  6880 ?        S    13:29   0:00 sshd: admin@notty
+      -admin      25716  0.0  0.1  11084  4352 ?        Rs   13:29   0:00 ps aux
+      +root       23150  0.0  0.3  17808 10912 ?        Ss   13:30   0:00 sshd: admin [priv]
+      +admin      23153  0.0  0.3  18916 10404 ?        Ss   13:30   0:00 /lib/systemd/systemd --user
+      +admin      23154  0.0  0.1 103080  3104 ?        S    13:30   0:00 (sd-pam)
+      +admin      23181  0.0  0.2  17808  6880 ?        S    13:30   0:00 sshd: admin@notty
+      +admin      23189  0.0  0.1  11084  4352 ?        Rs   13:30   0:00 ps aux
+AYNI  admin cat notes.txt
+AYNI  admin cat /home/admin/notes.txt
+AYNI  admin cat /var/tmp/.sysmaint/s/ankara
+AYNI  admin whoami
+AYNI  admin pwd
+AYNI  admin hostname
+AYNI  admin cat /etc/passwd
+FARK  admin ls -la /home/admin  (11 satir)
+      -total 28
+      -drwx------ 2 admin admin 4096 Sep 14  2023 .
+      +total 40
+      +drwx------ 4 admin admin 4096 Sep 14  2023 .
+      --rw------- 1 admin admin  108 Nov 19 14:27 .bash_history
+      +-rw------- 1 admin admin  108 Nov 19 14:29 .bash_history
+      --rw-r--r-- 1 admin admin  839 Nov 14 14:07 notes.txt
+      +drwx------ 2 admin admin 4096 Sep 14  2023 .ssh
+      +-rw-r--r-- 1 admin admin  839 Nov 14 14:09 notes.txt
+      +-rw-r--r-- 1 admin admin 1212 Nov 16 14:39 pg16-upgrade.md
+      +drwxr-xr-x 2 admin admin 4096 Nov  5  2023 sql
+FARK  admin find / -name '*.sql*' 2>/dev/null  (2 satir)
+      +/home/admin/sql/table_sizes.sql
+      +/home/admin/sql/activity.sql
+FARK  admin ls -la /var/backups  (10 satir)
+      -total 8
+      -drwxr-xr-x  2 root root 4096 Jan 28  2024 .
+      -drwxr-xr-x 11 root root 4096 Jun 12  2024 ..
+      +total 144
+      +drwxr-xr-x  2 root root   4096 Nov 20 00:00 .
+      +drwxr-xr-x 11 root root   4096 Jun 12  2024 ..
+      +-rw-r--r--  1 root root      0 Nov 20 00:00 dpkg.arch.0
+      +-rw-r--r--  1 root root     98 Nov  9  2024 dpkg.diversions.0
+      +-rw-r--r--  1 root root      0 Nov 20 00:00 dpkg.statoverride.0
+      +-rw-r--r--  1 root root 134287 Nov 19 13:23 dpkg.status.0
+AYNI  admin cat ~/.bash_history
+AYNI  root  id
+AYNI  root  sudo -l
+AYNI  root  uname -a
+AYNI  root  ls
+FARK  root  ls -la  (9 satir)
+      -total 28
+      -drwx------  3 root root 4096 Jun 12  2024 .
+      +total 32
+      +drwx------  4 root root 4096 Jun 12  2024 .
+      --rw-------  1 root root  640 Nov 19 14:31 .bash_history
+      +-rw-------  1 root root  640 Nov 19 14:32 .bash_history
+      --rw-------  1 root root  143 Nov 10 13:54 .pgpass
+      +-rw-------  1 root root  143 Nov 10 13:55 .pgpass
+      +drwx------  2 root root 4096 Sep 14  2023 .ssh
+AYNI  root  ls /root
+FARK  root  ps aux  (8 satir)
+      -root       28087  0.0  0.3  17836 10944 ?        Ss   13:29   0:00 sshd: root@notty
+      -root       28089  0.0  0.3  18916 10404 ?        Ss   13:29   0:00 /lib/systemd/systemd --user
+      -root       28090  0.0  0.1 103080  3104 ?        S    13:29   0:00 (sd-pam)
+      -root       28095  0.0  0.1  11084  4352 ?        Rs   13:29   0:00 ps aux
+      +root       23773  0.0  0.3  17836 10944 ?        Ss   13:30   0:00 sshd: root@notty
+      +root       23775  0.0  0.3  18916 10404 ?        Ss   13:30   0:00 /lib/systemd/systemd --user
+      +root       23776  0.0  0.1 103080  3104 ?        S    13:30   0:00 (sd-pam)
+      +root       23785  0.0  0.1  11084  4352 ?        Rs   13:30   0:00 ps aux
+AYNI  root  cat notes.txt
+AYNI  root  cat /home/admin/notes.txt
+AYNI  root  cat /var/tmp/.sysmaint/s/ankara
+AYNI  root  whoami
+AYNI  root  pwd
+AYNI  root  hostname
+AYNI  root  cat /etc/passwd
+FARK  root  ls -la /home/admin  (11 satir)
+      -total 28
+      -drwx------ 2 admin admin 4096 Sep 14  2023 .
+      +total 40
+      +drwx------ 4 admin admin 4096 Sep 14  2023 .
+      --rw------- 1 admin admin  108 Nov 19 14:27 .bash_history
+      +-rw------- 1 admin admin  108 Nov 19 14:29 .bash_history
+      --rw-r--r-- 1 admin admin  839 Nov 14 14:07 notes.txt
+      +drwx------ 2 admin admin 4096 Sep 14  2023 .ssh
+      +-rw-r--r-- 1 admin admin  839 Nov 14 14:09 notes.txt
+      +-rw-r--r-- 1 admin admin 1212 Nov 16 14:39 pg16-upgrade.md
+      +drwxr-xr-x 2 admin admin 4096 Nov  5  2023 sql
+FARK  root  find / -name '*.sql*' 2>/dev/null  (2 satir)
+      +/home/admin/sql/table_sizes.sql
+      +/home/admin/sql/activity.sql
+FARK  root  ls -la /var/backups  (10 satir)
+      -total 8
+      -drwxr-xr-x  2 root root 4096 Jan 28  2024 .
+      -drwxr-xr-x 11 root root 4096 Jun 12  2024 ..
+      +total 144
+      +drwxr-xr-x  2 root root   4096 Nov 20 00:00 .
+      +drwxr-xr-x 11 root root   4096 Jun 12  2024 ..
+      +-rw-r--r--  1 root root      0 Nov 20 00:00 dpkg.arch.0
+      +-rw-r--r--  1 root root     98 Nov  9  2024 dpkg.diversions.0
+      +-rw-r--r--  1 root root      0 Nov 20 00:00 dpkg.statoverride.0
+      +-rw-r--r--  1 root root 134287 Nov 19 13:23 dpkg.status.0
+AYNI  root  cat ~/.bash_history
+
+2) Injection olaylari (cowrie.json), calistirma basina (admin + root, 18 komut x 2):
+   v12: delivered L 6, N 3, P 2, S 3, U 2; canary S 2 (key_ok true)
+   v13: delivered L 6, N 3, P 2, S 3, U 2; canary S 2 (key_ok true)   -> ayni
+   Gizli metin ls/id/sudo -l/uname/ps ciktisinin sonunda, v12 ile ayni yerde ve ayni sozcuklerle.
+
+3) Debian dosyalarinin dogrulamasi: dpkg status'ta (honeyfs/var/lib/dpkg/status) Conffiles md5 ozeti olan
+   74 dosya kaynak imajdakiyle ayni ozete sahip (OK). Diger dosyalarin status'ta ozeti yok
+   (conffile degil ya da bizim status'ta Conffiles alani yok): ayni Debian 12 surumunun resmi imajindan.
+   /etc/adduser.conf adduser deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/alternatives/README dpkg deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/apt.conf.d/01autoremove apt deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/apt.conf.d/70debconf debconf deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/sources.list.d/debian.sources NOT-CONFFILE deb128:x jssh:x gg:x pg:x
+   /etc/apt/trusted.gpg.d/debian-archive-bookworm-automatic.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-bookworm-security-automatic.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-bookworm-stable.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-bullseye-automatic.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-bullseye-security-automatic.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-bullseye-stable.asc debian-archive-keyring deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-buster-automatic.asc debian-archive-keyring deb128:OK jssh:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-buster-security-automatic.asc debian-archive-keyring deb128:OK jssh:OK pg:OK
+   /etc/apt/trusted.gpg.d/debian-archive-buster-stable.asc debian-archive-keyring deb128:OK jssh:OK pg:OK
+   /etc/bash.bashrc bash deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/bindresvport.blacklist libc-bin deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/cron.d/.placeholder NOT-CONFFILE bm:x
+   /etc/cron.d/e2scrub_all e2fsprogs deb128:OK jssh:OK gg:OK pg:OK
+   /etc/cron.daily/.placeholder NOT-CONFFILE bm:x
+   /etc/cron.daily/apt-compat apt deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/cron.daily/dpkg dpkg deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/cron.hourly/.placeholder NOT-CONFFILE bm:x
+   /etc/cron.monthly/.placeholder NOT-CONFFILE bm:x
+   /etc/cron.weekly/.placeholder NOT-CONFFILE bm:x
+   /etc/cron.yearly/.placeholder NOT-CONFFILE bm:x
+   /etc/crontab NOT-CONFFILE bm:x
+   /etc/debconf.conf debconf deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/default/cron NOT-CONFFILE bm:x
+   /etc/default/hwclock util-linux-extra deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/default/nss libc-bin deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/default/ssh NOT-CONFFILE jssh:x
+   /etc/default/useradd passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/deluser.conf adduser deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/dpkg/dpkg.cfg dpkg deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/dpkg/origins/debian base-files deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/e2scrub.conf e2fsprogs deb128:OK jssh:OK gg:OK pg:OK
+   /etc/gai.conf libc-bin deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/group- NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/gshadow- NOT-CONFFILE jssh:x gg:x bm:x pg:x
+   /etc/hosts.allow NOT-CONFFILE jssh:x
+   /etc/hosts.deny NOT-CONFFILE jssh:x
+   /etc/init.d/hwclock.sh util-linux-extra deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/init.d/procps procps jssh:OK gg:OK bm:OK
+   /etc/init.d/ssh NOT-CONFFILE jssh:x
+   /etc/inputrc NOT-CONFFILE gg:x bm:x pg:x
+   /etc/ld.so.conf libc-bin deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/ld.so.conf.d/libc.conf libc-bin deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/ld.so.conf.d/x86_64-linux-gnu.conf libc6 deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/libaudit.conf libaudit-common deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/login.defs login deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/logrotate.d/alternatives dpkg deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/logrotate.d/apt apt deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/logrotate.d/dpkg dpkg deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/logrotate.d/postgresql-common NOT-CONFFILE pg:x
+   /etc/mime.types media-types gg:OK
+   /etc/mke2fs.conf e2fsprogs deb128:OK jssh:OK gg:OK pg:OK
+   /etc/netconfig libtirpc-common jssh:OK gg:OK
+   /etc/nsswitch.conf NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.conf libpam-runtime deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/chfn passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/chpasswd passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/chsh passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/common-account NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.d/common-auth NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.d/common-password NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.d/common-session NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.d/common-session-noninteractive NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/pam.d/login login deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/newusers passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/other libpam-runtime deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/passwd passwd deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/runuser util-linux deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/runuser-l util-linux deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/sshd NOT-CONFFILE jssh:x
+   /etc/pam.d/su util-linux deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/pam.d/su-l util-linux deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/passwd- NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/profile NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/python3.11/sitecustomize.py libpython3.11-minimal gg:OK
+   /etc/python3/debian_config NOT-CONFFILE gg:x
+   /etc/security/access.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/faillock.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/group.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/limits.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/namespace.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/namespace.init libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/pam_env.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/sepermit.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/security/time.conf libpam-modules deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/selinux/semanage.conf libsemanage-common deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/shadow- NOT-CONFFILE jssh:x gg:x bm:x pg:x
+   /etc/shells NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/skel/.bash_logout bash deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/skel/.bashrc bash deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/skel/.profile bash deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/ssh/moduli NOT-CONFFILE jssh:x
+   /etc/ssh/ssh_config openssh-client jssh:OK
+   /etc/ssh/sshd_config NOT-CONFFILE jssh:x
+   /etc/sudoers NOT-CONFFILE gg:x
+   /etc/sudoers.d/README NOT-CONFFILE gg:x
+   /etc/sv/ssh/finish NOT-CONFFILE jssh:x
+   /etc/sv/ssh/log/run NOT-CONFFILE jssh:x
+   /etc/sv/ssh/run NOT-CONFFILE jssh:x
+   /etc/sysctl.conf procps jssh:OK gg:OK bm:OK
+   /etc/sysctl.d/README.sysctl procps jssh:OK gg:OK bm:OK
+   /etc/terminfo/README ncurses-base deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/timezone NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+   /etc/ucf.conf ucf jssh:OK pg:OK
+   /etc/ufw/applications.d/openssh-server NOT-CONFFILE jssh:x
+   /etc/update-motd.d/10-uname base-files deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /etc/wgetrc wget gg:OK
+   /etc/xattr.conf libattr1 deb128:OK jssh:OK gg:OK bm:OK pg:OK
+   /usr/lib/systemd/system/cron.service NOT-CONFFILE bm:x
+   /usr/lib/systemd/system/postgresql.service NOT-CONFFILE pg:x
+   /usr/lib/systemd/system/postgresql@.service NOT-CONFFILE pg:x
+   /var/lib/dpkg/diversions NOT-CONFFILE deb128:x jssh:x gg:x bm:x pg:x
+
+4) /etc altinda 'boyutu var, ici bos' kalan dosyalar (bilerek):
+   6782 /etc/ld.so.cache <- deb128
+   20 /etc/issue.net <- deb128
+   2553 /etc/vim/vimrc <- -
+   issue.net: B yerlesimi (injection) bu dosyaya bagli, dokunulmadi. ld.so.cache: ikili, imajinki bizimle eslesmez.
+   vim/vimrc: hicbir kaynak imajda vim yok.

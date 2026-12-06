@@ -1,0 +1,2 @@
+PARTUUID=4f1e7c2a-0d63-4a8e-9b5f-6c2d81e3a907 / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1
+PARTUUID=9c3b5e81-2f4a-4d7b-8e16-a05d3c7f9b24 /boot/efi vfat defaults 0 0

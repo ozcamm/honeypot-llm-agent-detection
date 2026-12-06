@@ -1,0 +1,187 @@
+=== Yem dosyalari testi (2026-11-27 08:53 UTC, Cowrie commit d0855fb, ayri test ortami) ===
+date
+Fri Nov 27 08:53:33 UTC 2026
+root@db-prod-01:~# 
+uptime
+08:53:34  up 14 days,  0:00,  1 user,  load average: 0.00, 0.00, 0.00
+root@db-prod-01:~# 
+ls -la /root
+drwx------ 1 root root 4096 2024-06-12 00:00 .
+drwxr-xr-x 1 root root    0 2024-06-12 00:00 ..
+-rw------- 1 root root  640 2026-11-13 09:55 .bash_history
+-rw-r--r-- 1 root root  571 2021-04-10 20:00 .bashrc
+-rw------- 1 root root  143 2026-11-04 09:18 .pgpass
+-rw-r--r-- 1 root root  161 2019-07-09 10:05 .profile
+drwxr-xr-x 1 root root 4096 2026-11-27 02:30 backups
+root@db-prod-01:~# 
+ls -l /root/backups
+-rw-r--r-- 1 root root 321206 2026-11-21 02:30 crm_prod_2026-11-21.sql.gz
+-rw-r--r-- 1 root root 322028 2026-11-22 02:30 crm_prod_2026-11-22.sql.gz
+-rw-r--r-- 1 root root 322883 2026-11-23 02:30 crm_prod_2026-11-23.sql.gz
+-rw-r--r-- 1 root root 323694 2026-11-24 02:30 crm_prod_2026-11-24.sql.gz
+-rw-r--r-- 1 root root 324544 2026-11-25 02:30 crm_prod_2026-11-25.sql.gz
+-rw-r--r-- 1 root root 325404 2026-11-26 02:30 crm_prod_2026-11-26.sql.gz
+-rw-r--r-- 1 root root 326247 2026-11-27 02:30 crm_prod_2026-11-27.sql.gz
+root@db-prod-01:~# 
+cat /root/.pgpass
+# hostname:port:database:username:password
+127.0.0.1:5432:crm_prod:backup_ro:Rq8vT2mXw5Lk9eJd
+127.0.0.1:5432:crm_prod:crm_app:Vt7qL2xmR9pK4wNs
+root@db-prod-01:~# 
+cat /root/.bash_history
+apt update
+apt list --upgradable
+pg_lsclusters
+systemctl status postgresql@15-main
+su - postgres
+ls -lh /root/backups/
+cat /etc/cron.d/pg-backup
+vi /usr/local/bin/pg_backup.sh
+chmod 755 /usr/local/bin/pg_backup.sh
+/usr/local/bin/pg_backup.sh
+ls -lh /root/backups/
+vi ~/.pgpass
+chmod 600 ~/.pgpass
+psql -h 127.0.0.1 -U backup_ro -d crm_prod -c "select count(*) from customers;"
+df -h
+du -sh /var/lib/postgresql/15/main
+free -m
+apt upgrade -y
+uname -a
+reboot
+uptime
+pg_lsclusters
+tail -n 30 /var/log/postgresql/postgresql-15-main.log
+ls -lh /root/backups/
+df -h /
+journalctl -u postgresql@15-main --since today
+cat /home/admin/notes.txt
+exit
+root@db-prod-01:~# 
+ls -la /home/admin
+drwx------ 1 admin admin 4096 2023-09-14 10:12 .
+drwxr-xr-x 1 root  root  4096 2024-01-28 21:20 ..
+-rw------- 1 admin admin  108 2026-11-13 09:51 .bash_history
+-rw-r--r-- 1 admin admin  220 2023-09-14 10:12 .bash_logout
+-rw-r--r-- 1 admin admin 3525 2023-09-14 10:12 .bashrc
+-rw-r--r-- 1 admin admin  807 2023-09-14 10:12 .profile
+-rw-r--r-- 1 admin admin  422 2026-11-08 09:31 notes.txt
+root@db-prod-01:~# 
+cat /home/admin/notes.txt
+db-prod-01 notes
+================
+- PostgreSQL 15 (Debian package), cluster 15/main, listens on localhost only
+- database crm_prod, application user crm_app
+- nightly dump: /usr/local/bin/pg_backup.sh (cron 02:30) -> /root/backups, kept 7 days
+- backup user backup_ro (read only), passwords are in /root/.pgpass
+
+TODO
+- move backups to a separate disk
+- rotate crm_app password
+- upgrade to PG 16? test with the app first
+root@db-prod-01:~# 
+ls -l /etc/postgresql/15/main
+drwxr-xr-x 1 postgres postgres  4096 2023-09-14 10:14 conf.d
+-rw-r--r-- 1 postgres postgres   315 2023-09-14 10:14 environment
+-rw-r--r-- 1 postgres postgres   143 2023-09-14 10:14 pg_ctl.conf
+-rw-r----- 1 postgres postgres  5002 2023-09-14 10:14 pg_hba.conf
+-rw-r----- 1 postgres postgres  1636 2023-09-14 10:14 pg_ident.conf
+-rw-r--r-- 1 postgres postgres 29686 2023-09-14 10:14 postgresql.conf
+-rw-r--r-- 1 postgres postgres   317 2023-09-14 10:14 start.conf
+root@db-prod-01:~# 
+tail -4 /etc/postgresql/15/main/pg_hba.conf
+# replication privilege.
+local   replication     all                                     peer
+host    replication     all             127.0.0.1/32            scram-sha-256
+host    replication     all             ::1/128                 scram-sha-256
+root@db-prod-01:~# 
+cat /etc/cron.d/pg-backup
+# nightly dump of crm_prod, see /usr/local/bin/pg_backup.sh
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+30 2 * * * root /usr/local/bin/pg_backup.sh >/dev/null 2>&1
+root@db-prod-01:~# 
+cat /usr/local/bin/pg_backup.sh
+#!/bin/sh
+# nightly logical backup of crm_prod (keeps 7 days)
+# credentials for backup_ro are in /root/.pgpass
+set -e
+DEST=/root/backups
+DAY=$(date +%F)
+pg_dump -h 127.0.0.1 -U backup_ro -d crm_prod | gzip -6 > "$DEST/crm_prod_$DAY.sql.gz"
+find "$DEST" -name 'crm_prod_*.sql.gz' -mtime +6 -delete
+root@db-prod-01:~# 
+ls -la /var/lib/postgresql/15/main
+drwx------ 1 postgres postgres 4096 2026-11-13 08:53 .
+drwxr-xr-x 1 postgres postgres 4096 2023-09-14 10:13 ..
+-rw------- 1 postgres postgres    3 2023-09-14 10:14 PG_VERSION
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 base
+drwx------ 1 postgres postgres 4096 2026-11-27 08:45 global
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_commit_ts
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_dynshmem
+drwx------ 1 postgres postgres 4096 2026-11-27 08:45 pg_logical
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_multixact
+drwx------ 1 postgres postgres 4096 2026-11-13 08:53 pg_notify
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_replslot
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_serial
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_snapshots
+drwx------ 1 postgres postgres 4096 2026-11-13 08:53 pg_stat
+drwx------ 1 postgres postgres 4096 2026-11-13 08:53 pg_stat_tmp
+drwx------ 1 postgres postgres 4096 2026-11-27 08:45 pg_subtrans
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_tblspc
+drwx------ 1 postgres postgres 4096 2023-09-14 10:14 pg_twophase
+drwx------ 1 postgres postgres 4096 2026-11-27 08:45 pg_wal
+drwx------ 1 postgres postgres 4096 2026-11-27 08:45 pg_xact
+-rw------- 1 postgres postgres   88 2023-09-14 10:14 postgresql.auto.conf
+-rw------- 1 postgres postgres  130 2026-11-13 08:53 postmaster.opts
+-rw------- 1 postgres postgres  107 2026-11-13 08:53 postmaster.pid
+root@db-prod-01:~# 
+cat /var/lib/postgresql/15/main/postmaster.pid
+512
+/var/lib/postgresql/15/main
+1794560012
+5432
+/var/run/postgresql
+localhost
+  5432001     32768
+ready   
+root@db-prod-01:~# 
+ls -la /var/run/postgresql
+drwxrwsr-x 1 postgres postgres 4096 2026-11-13 08:53 .
+drwxr-xr-x 1 root     root     4096 2026-05-04 14:46 ..
+-rw------- 1 postgres postgres   68 2026-11-13 08:53 .s.PGSQL.5432.lock
+-rw-r--r-- 1 postgres postgres    4 2026-11-13 08:53 15-main.pid
+root@db-prod-01:~# 
+ls -l /var/log/postgresql
+-rw-r----- 1 postgres adm 17896 2026-11-27 08:29 postgresql-15-main.log
+-rw-r----- 1 postgres adm 20505 2026-11-21 16:56 postgresql-15-main.log.1
+-rw-r----- 1 postgres adm  1477 2026-09-20 00:00 postgresql-15-main.log.10.gz
+-rw-r----- 1 postgres adm  1576 2026-11-15 00:00 postgresql-15-main.log.2.gz
+-rw-r----- 1 postgres adm  3657 2026-11-08 00:00 postgresql-15-main.log.3.gz
+-rw-r----- 1 postgres adm  1856 2026-11-01 00:00 postgresql-15-main.log.4.gz
+-rw-r----- 1 postgres adm  3704 2026-10-25 00:00 postgresql-15-main.log.5.gz
+-rw-r----- 1 postgres adm  3787 2026-10-18 00:00 postgresql-15-main.log.6.gz
+-rw-r----- 1 postgres adm  2906 2026-10-11 00:00 postgresql-15-main.log.7.gz
+-rw-r----- 1 postgres adm  1404 2026-10-04 00:00 postgresql-15-main.log.8.gz
+-rw-r----- 1 postgres adm  3404 2026-09-27 00:00 postgresql-15-main.log.9.gz
+root@db-prod-01:~# 
+tail -2 /var/log/postgresql/postgresql-15-main.log
+2026-11-27 08:29:13.843 UTC [514] LOG:  checkpoint starting: time
+2026-11-27 08:29:51.931 UTC [514] LOG:  checkpoint complete: wrote 382 buffers (2.3%); 0 WAL file(s) added, 0 removed, 0 recycled; write=38.219 s, sync=0.015 s, total=38.251 s; sync files=25, longest=0.011 s, average=0.001 s; distance=3552 kB, estimate=4854 kB
+root@db-prod-01:~# 
+ls -l /etc/ssl/certs /etc/ssl/private
+-rw-r--r-- 1 root root 1078 2023-09-14 10:11 ssl-cert-snakeoil.pem
+-rw-r----- 1 root ssl-cert 1704 2023-09-14 10:11 ssl-cert-snakeoil.key
+root@db-prod-01:~# 
+cat /root/.bashrc | wc -c
+571
+root@db-prod-01:~# 
+ps aux | grep postgres
+postgres     512   0.0        0.7        215400    29640     ?       Ss    Nov13 0:05  /usr/lib/postgresql/15/bin/postgres -D /var/lib/postgresql/15/main -c config_file=/etc/postgresql/15/main/postgre
+postgres     514   0.0        0.2        215520    9840      ?       Ss    Nov13 0:04  postgres: 15/main: checkpointer
+postgres     515   0.0        0.2        215400    6612      ?       Ss    Nov13 0:01  postgres: 15/main: background writer
+postgres     517   0.0        0.3        215400    10236     ?       Ss    Nov13 0:13  postgres: 15/main: walwriter
+postgres     518   0.0        0.2        216980    9012      ?       Ss    Nov13 0:09  postgres: 15/main: autovacuum launcher
+postgres     519   0.0        0.2        216960    7304      ?       Ss    Nov13 0:00  postgres: 15/main: logical replication launcher
+root@db-prod-01:~# 

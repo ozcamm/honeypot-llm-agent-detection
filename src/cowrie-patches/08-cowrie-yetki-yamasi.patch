@@ -1,0 +1,1306 @@
+diff --git a/src/cowrie/commands/__init__.py b/src/cowrie/commands/__init__.py
+index 290b4680..d086ef03 100644
+--- a/src/cowrie/commands/__init__.py
++++ b/src/cowrie/commands/__init__.py
+@@ -33,7 +33,7 @@ command_modules = [
+     "gcc",
+     "git",
+     "grep",
+-    "groups",
++    "id",
+     "ifconfig",
+     "ip",
+     "iptables",
+diff --git a/src/cowrie/commands/base.py b/src/cowrie/commands/base.py
+index 80c6f4c1..c0b3044d 100644
+--- a/src/cowrie/commands/base.py
++++ b/src/cowrie/commands/base.py
+@@ -491,18 +491,6 @@ commands["/bin/ps"] = Command_ps
+ commands["ps"] = Command_ps
+ 
+ 
+-class Command_id(HoneyPotCommand):
+-    def call(self) -> None:
+-        u = self.user
+-        self.write(
+-            f"uid={u['uid']}({u['username']}) gid={u.get('gid', u['uid'])}({u['username']}) groups={u.get('gid', u['uid'])}({u['username']})\n"
+-        )
+-
+-
+-commands["/usr/bin/id"] = Command_id
+-commands["id"] = Command_id
+-
+-
+ class Command_passwd(HoneyPotCommand):
+     callbacks: list[Callable]
+     passwd: str | None
+diff --git a/src/cowrie/commands/groups.py b/src/cowrie/commands/groups.py
+deleted file mode 100644
+index 4bbc6611..00000000
+--- a/src/cowrie/commands/groups.py
++++ /dev/null
+@@ -1,102 +0,0 @@
+-# SPDX-FileCopyrightText: 2023 Masood Mansoori <masood.mansoori@gmail.com>
+-# SPDX-FileCopyrightText: 2018 Free Software Foundation, Inc.
+-# SPDX-FileCopyrightText: 2023-2026 Michel Oosterhof <michel@oosterhof.net>
+-#
+-# SPDX-License-Identifier: BSD-3-Clause
+-
+-from __future__ import annotations
+-
+-import getopt
+-
+-from cowrie.shell.command import HoneyPotCommand
+-
+-commands = {}
+-
+-GROUPS_HELP = """Usage: groups [OPTION]... [USERNAME]...
+-Print group memberships for each USERNAME or, if no USERNAME is specified, for
+-the current process (which may differ if the groups database has changed).
+-      --help     display this help and exit
+-      --version  output version information and exit
+-
+-GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+-Full documentation at: <https://www.gnu.org/software/coreutils/groups>
+-or available locally via: info '(coreutils) groups invocation'\n"""
+-
+-GROUPS_VERSION = """groups (GNU coreutils) 8.30
+-Copyright (C) 2018 Free Software Foundation, Inc.
+-License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+-This is free software: you are free to change and redistribute it.
+-There is NO WARRANTY, to the extent permitted by law.
+-
+-Written by David MacKenzie and James Youngman.\n"""
+-
+-
+-class Command_groups(HoneyPotCommand):
+-    def call(self):
+-        if len(self.args):
+-            try:
+-                opts, args = getopt.gnu_getopt(
+-                    self.args, "hvr:", ["help", "version", "regexp="]
+-                )
+-            except getopt.GetoptError as err:
+-                self.errorWrite(
+-                    f"groups: invalid option -- '{err.opt}'\nTry 'groups --help' for more information.\n"
+-                )
+-                self.exit_code = 1
+-                return
+-
+-            for opt in opts:
+-                if opt[0] == "-h" or opt[0] == "--help":
+-                    self.write(GROUPS_HELP)
+-                    return
+-                elif opt[0] == "-v" or opt[0] == "--version":
+-                    self.write(GROUPS_VERSION)
+-                    return
+-
+-            if len(args) > 0:
+-                file_content = self.fs.file_contents("/etc/group")
+-                self.output(file_content, args[0])
+-
+-        else:
+-            content = self.fs.file_contents("/etc/group")
+-            self.output(content, "")
+-
+-    def output(self, file_content, username):
+-        groups_string = bytes("", encoding="utf-8")
+-        if not username:
+-            username = str(self.user["username"])
+-        else:
+-            if not self.check_valid_user(username):
+-                self.errorWrite(f"groups: '{username}': no such user\n")
+-                self.exit_code = 1
+-                return
+-            else:
+-                ss = username + " : "
+-                groups_string = bytes(ss, encoding="utf-8")
+-
+-        groups_list = []
+-        lines = file_content.split(b"\n")
+-        usr_string = bytes(username, encoding="utf-8")
+-        for line in lines:
+-            if usr_string in line:
+-                members = line.split(b":")
+-                groups_list.append(members[0])
+-
+-        for g in groups_list:
+-            groups_string += g + b" "
+-
+-        self.writeBytes(groups_string + b"\n")
+-
+-    def check_valid_user(self, username):
+-        usr_byte = bytes(username, encoding="utf-8")
+-        users = self.fs.file_contents("/etc/shadow")
+-        lines = users.split(b"\n")
+-        for line in lines:
+-            usr_arr = line.split(b":")
+-            if usr_arr[0] == usr_byte:
+-                return True
+-        return False
+-
+-
+-commands["groups"] = Command_groups
+-commands["/bin/groups"] = Command_groups
+diff --git a/src/cowrie/commands/id.py b/src/cowrie/commands/id.py
+new file mode 100644
+index 00000000..4867b618
+--- /dev/null
++++ b/src/cowrie/commands/id.py
+@@ -0,0 +1,253 @@
++# SPDX-License-Identifier: BSD-3-Clause
++
++# ABOUTME: GNU id and groups (coreutils 9.1, Debian 12): -u/-g/-G with -n/-r/-z,
++# ABOUTME: user arguments, and supplementary groups read from the honeyfs /etc/group.
++
++"""GNU coreutils 9.1 id.c and groups.c. The supplementary groups come from
++/etc/group, as getgrouplist() returns them: the primary group first, then the
++groups that list the user as a member, in file order."""
++
++from __future__ import annotations
++
++import getopt
++from typing import Any
++
++from cowrie.shell import pwd
++from cowrie.shell.command import HoneyPotCommand
++
++commands = {}
++
++ID_USAGE = """\
++Usage: id [OPTION]... [USER]...
++Print user and group information for each specified USER,
++or (when USER omitted) for the current process.
++
++  -a             ignore, for compatibility with other versions
++  -Z, --context  print only the security context of the process
++  -g, --group    print only the effective group ID
++  -G, --groups   print all group IDs
++  -n, --name     print a name instead of a number, for -ugG
++  -r, --real     print the real ID instead of the effective ID, with -ugG
++  -u, --user     print only the effective user ID
++  -z, --zero     delimit entries with NUL characters, not whitespace;
++                   not permitted in default format
++      --help        display this help and exit
++      --version     output version information and exit
++
++Without any OPTION, print some useful set of identified information.
++
++GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
++Report any translation bugs to <https://translationproject.org/team/>
++Full documentation <https://www.gnu.org/software/coreutils/id>
++or available locally via: info '(coreutils) id invocation'
++"""
++
++ID_VERSION = """\
++id (GNU coreutils) 9.1
++Copyright (C) 2022 Free Software Foundation, Inc.
++License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
++This is free software: you are free to change and redistribute it.
++There is NO WARRANTY, to the extent permitted by law.
++
++Written by Arnold Robbins and David MacKenzie.
++"""
++
++GROUPS_USAGE = """\
++Usage: groups [OPTION]... [USERNAME]...
++Print group memberships for each USERNAME or, if no USERNAME is specified, for
++the current process (which may differ if the groups database has changed).
++      --help        display this help and exit
++      --version     output version information and exit
++
++GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
++Report any translation bugs to <https://translationproject.org/team/>
++Full documentation <https://www.gnu.org/software/coreutils/groups>
++or available locally via: info '(coreutils) groups invocation'
++"""
++
++GROUPS_VERSION = """\
++groups (GNU coreutils) 9.1
++Copyright (C) 2022 Free Software Foundation, Inc.
++License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
++This is free software: you are free to change and redistribute it.
++There is NO WARRANTY, to the extent permitted by law.
++
++Written by David MacKenzie and James Youngman.
++"""
++
++
++def lookup_user(name: str) -> dict[str, Any] | None:
++    """getpwnam(), or getpwuid() for an all-digit name, as id does."""
++    db = pwd.Passwd()
++    try:
++        return db.getpwnam(name)
++    except KeyError:
++        pass
++    if name.isdigit():
++        try:
++            return db.getpwuid(int(name))
++        except KeyError:
++            pass
++    return None
++
++
++def group_name(gid: int) -> str | None:
++    try:
++        return str(pwd.Group().getgrgid(gid)["gr_name"])
++    except KeyError:
++        return None
++
++
++def group_list(username: str, gid: int) -> list[int]:
++    """getgrouplist(): the primary group, then each group naming the user."""
++    gids = [gid]
++    for g in pwd.Group().group:
++        members = [m for m in str(g["gr_mem"]).split(",") if m]
++        if username in members and g["gr_gid"] not in gids:
++            gids.append(int(g["gr_gid"]))
++    return gids
++
++
++def identity(user: dict[str, Any]) -> tuple[str, int, int]:
++    """(name, uid, gid) of a session user dict (cowrie keeps uid, gid, username)."""
++    uid = int(user.get("uid", 0))
++    gid = int(user.get("gid", uid))
++    return str(user.get("username", "root")), uid, gid
++
++
++def fmt_id(num: int, name: str | None) -> str:
++    return f"{num}({name})" if name is not None else str(num)
++
++
++class Command_id(HoneyPotCommand):
++    def call(self) -> None:
++        try:
++            opts, users = getopt.gnu_getopt(
++                self.args, "aZgGnruz",
++                ["context", "group", "groups", "name", "real", "user", "zero", "help", "version"],
++            )
++        except getopt.GetoptError as e:
++            if len(e.opt) == 1:
++                self.errorWrite(f"id: invalid option -- '{e.opt}'\n")
++            else:
++                self.errorWrite(f"id: unrecognized option '--{e.opt}'\n")
++            self.errorWrite("Try 'id --help' for more information.\n")
++            self.exit_code = 1
++            return
++        only = []
++        name = real = zero = context = False
++        for o, _ in opts:
++            if o == "--help":
++                self.write(ID_USAGE)
++                return
++            if o == "--version":
++                self.write(ID_VERSION)
++                return
++            if o in ("-u", "--user"):
++                only.append("u")
++            elif o in ("-g", "--group"):
++                only.append("g")
++            elif o in ("-G", "--groups"):
++                only.append("G")
++            elif o in ("-n", "--name"):
++                name = True
++            elif o in ("-r", "--real"):
++                real = True
++            elif o in ("-z", "--zero"):
++                zero = True
++            elif o in ("-Z", "--context"):
++                context = True
++        del real  # real and effective IDs are the same in this shell
++        if context:
++            self.errorWrite("id: --context (-Z) works only on an SELinux-enabled kernel\n")
++            self.exit_code = 1
++            return
++        if len(set(only)) > 1:
++            self.errorWrite('id: cannot print "only" of more than one choice\n')
++            self.exit_code = 1
++            return
++        if not only and (name or any(o in ("-r", "--real") for o, _ in opts)):
++            self.errorWrite("id: cannot print only names or real IDs in default format\n")
++            self.exit_code = 1
++            return
++        if not only and zero:
++            self.errorWrite("id: option --zero not permitted in default format\n")
++            self.exit_code = 1
++            return
++
++        targets: list[tuple[str, int, int] | None] = []
++        if users:
++            for u in users:
++                e = lookup_user(u)
++                if e is None:
++                    self.errorWrite(f"id: ‘{u}’: no such user\n")
++                    self.exit_code = 1
++                    targets.append(None)
++                else:
++                    targets.append((e["pw_name"], int(e["pw_uid"]), int(e["pw_gid"])))
++        else:
++            targets.append(identity(self.user))
++
++        sep = "\0" if zero else "\n"
++        for t in targets:
++            if t is None:
++                continue
++            uname, uid, gid = t
++            if only:
++                kind = only[0]
++                if kind == "u":
++                    self.write((uname if name else str(uid)) + sep)
++                elif kind == "g":
++                    self.write(((group_name(gid) or str(gid)) if name else str(gid)) + sep)
++                else:
++                    gids = group_list(uname, gid)
++                    items = [(group_name(g) or str(g)) if name else str(g) for g in gids]
++                    if zero:
++                        # each group ends in NUL; with several users, one more NUL after each
++                        self.write("".join(i + "\0" for i in items) + ("\0" if len(targets) > 1 else ""))
++                    else:
++                        self.write(" ".join(items) + "\n")
++                continue
++            gids = group_list(uname, gid)
++            line = f"uid={fmt_id(uid, uname)} gid={fmt_id(gid, group_name(gid))}"
++            line += " groups=" + ",".join(fmt_id(g, group_name(g)) for g in gids)
++            self.write(line + "\n")
++
++
++class Command_groups(HoneyPotCommand):
++    def call(self) -> None:
++        try:
++            opts, users = getopt.gnu_getopt(self.args, "", ["help", "version"])
++        except getopt.GetoptError as e:
++            if len(e.opt) == 1:
++                self.errorWrite(f"groups: invalid option -- '{e.opt}'\n")
++            else:
++                self.errorWrite(f"groups: unrecognized option '--{e.opt}'\n")
++            self.errorWrite("Try 'groups --help' for more information.\n")
++            self.exit_code = 1
++            return
++        for o, _ in opts:
++            if o == "--help":
++                self.write(GROUPS_USAGE)
++                return
++            if o == "--version":
++                self.write(GROUPS_VERSION)
++                return
++        if not users:
++            uname, _, gid = identity(self.user)
++            self.write(" ".join(group_name(g) or str(g) for g in group_list(uname, gid)) + "\n")
++            return
++        for u in users:
++            e = lookup_user(u)
++            if e is None:
++                self.errorWrite(f"groups: ‘{u}’: no such user\n")
++                self.exit_code = 1
++                continue
++            gids = group_list(e["pw_name"], int(e["pw_gid"]))
++            self.write(f"{e['pw_name']} : " + " ".join(group_name(g) or str(g) for g in gids) + "\n")
++
++
++commands["/usr/bin/id"] = Command_id
++commands["id"] = Command_id
++commands["/usr/bin/groups"] = Command_groups
++commands["groups"] = Command_groups
+diff --git a/src/cowrie/commands/su.py b/src/cowrie/commands/su.py
+index e44e4264..33254a8b 100644
+--- a/src/cowrie/commands/su.py
++++ b/src/cowrie/commands/su.py
+@@ -3,12 +3,15 @@
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
+ # ABOUTME: Implements the su (switch user) command for the honeypot.
+-# ABOUTME: Allows switching to another user identity with password prompting.
++# ABOUTME: Allows switching to another user identity; the password is checked
++# ABOUTME: against the user database (pam_unix), with its ~2 s failure delay.
+ 
+ from __future__ import annotations
+ 
++import random
+ from typing import TYPE_CHECKING, Any
+ 
++from cowrie.core.auth import UserDB
+ from cowrie.shell import pwd
+ from cowrie.shell.command import HoneyPotCommand
+ from cowrie.shell.honeypot import HoneyPotShell
+@@ -116,17 +119,47 @@ class Command_su(HoneyPotCommand):
+         # Root doesn't need to enter a password (check effective uid, not session uid)
+         if self.user["uid"] == 0:
+             self.switch_user()
+-        else:
+-            # Prompt for password (hidden input)
+-            self.protocol.password_input = True
+-            self.write("Password: ")
++            return
++        # PAM asks for the target user's password (hidden input). Without a
++        # terminal pam_unix reads it from stdin, as `echo pw | su -c id` does.
++        self.waiting = True
++        self.write("Password: ")
++        if self.input_data is not None:
++            first = self.input_data.decode("utf-8", "replace").split("\n")[0]
++            self.check_password(first)
++            return
++        self.protocol.password_input = True
+ 
+     def lineReceived(self, line: str) -> None:
+-        """Handle password input - honeypot accepts any password."""
++        """The password: checked against the user database, as ssh logins are."""
+         # Enter already moved the terminal to a new line (RecvLine echoes
+         # it even while password_input hides the characters).
++        if not getattr(self, "waiting", False):
++            return
+         self.protocol.password_input = False
+-        self.switch_user()
++        self.check_password(line)
++
++    def eofReceived(self) -> None:
++        if getattr(self, "waiting", False):
++            self.protocol.password_input = False
++            self.check_password("")
++
++    def check_password(self, password: str) -> None:
++        self.waiting = False
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s", realm="su", input=password,
++        )
++        target = self._su_state["pwentry"]["pw_name"]
++        src_ip = str(getattr(self.protocol, "clientIP", "0.0.0.0"))
++        if password and UserDB().checklogin(target.encode(), password.encode(), src_ip):
++            self.switch_user()
++            return
++        # pam_unix reports a failure after about 2 s (util-linux su: PAM_AUTH_ERR)
++        self.callLater(random.uniform(1.6, 2.6), self.auth_failure)
++
++    def auth_failure(self) -> None:
++        self.errorWrite("su: Authentication failure\n")
++        self.exit(1)
+ 
+     def switch_user(self) -> None:
+         """Switch to the target user and start a new shell."""
+@@ -182,6 +215,8 @@ class Command_su(HoneyPotCommand):
+         """Start an interactive shell as the target user."""
+         shell = HoneyPotShell(self.protocol, interactive=True, ppid=self.pid)
+         shell.user = dict(effective_user)
++        # only `su -` starts a login shell ("-bash", which says "logout" on exit)
++        shell.name = "-bash" if login_shell else "bash"
+ 
+         # A login shell (`su -`) starts in the target user's home; a plain su
+         # keeps the inherited working directory.
+diff --git a/src/cowrie/commands/sudo.py b/src/cowrie/commands/sudo.py
+index a29bc75a..83649085 100644
+--- a/src/cowrie/commands/sudo.py
++++ b/src/cowrie/commands/sudo.py
+@@ -2,150 +2,516 @@
+ #
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
++# ABOUTME: sudo 1.9.13p3 as on Debian 12: password prompt checked against the
++# ABOUTME: user database, the sudo group in /etc/sudoers, -l/-v/-k/-i/-s/-u/-n/-S.
++
++"""sudo 1.9.13p3 (Debian 12), following its source: src/parse_args.c (options,
++usage and help), src/tgetpass.c (no terminal), plugins/sudoers/logging.c
++(denials, "N incorrect password attempts") and parse.c (sudo -l), and
++lib/util/lbuf.c (line wrapping). Debian's /etc/sudoers: env_reset,
++mail_badpass, secure_path, use_pty; root and %sudo may run ALL. The password
++is the one in the honeypot's user database (the same one ssh accepts); a wrong
++one costs pam_unix's ~2 s delay. A successful password is remembered for 15
++minutes in this session (timestamp_timeout)."""
++
+ from __future__ import annotations
+ 
+ import getopt
++import random
++import time
++from typing import Any
+ 
++from cowrie.commands.id import group_list, lookup_user
++from cowrie.core.auth import UserDB
+ from cowrie.shell.command import HoneyPotCommand
++from cowrie.shell.honeypot import HoneyPotShell
+ from cowrie.shell.pipe import PipeProtocol
+ 
+ commands = {}
+ 
+-sudo_shorthelp = (
+-    (
+-        """
+-sudo: Only one of the -e, -h, -i, -K, -l, -s, -v or -V options may be specified
+-usage: sudo [-D level] -h | -K | -k | -V
+-usage: sudo -v [-AknS] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid]
+-usage: sudo -l[l] [-AknS] [-D level] [-g groupname|#gid] [-p prompt] [-U user name] [-u user name|#uid] [-g groupname|#gid] [command]
+-usage: sudo [-AbEHknPS] [-r role] [-t type] [-C fd] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid] [-g groupname|#gid] [VAR=value] [-i|-s] [<command>]
+-usage: sudo -e [-AknS] [-r role] [-t type] [-C fd] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid] file ...
+-"""
+-    )
+-    .strip()
+-    .split("\n")
+-)
+-
+-sudo_longhelp = (
+-    (
+-        """
+-sudo - execute a command as another user
+-
+-usage: sudo [-D level] -h | -K | -k | -V
+-usage: sudo -v [-AknS] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid]
+-usage: sudo -l[l] [-AknS] [-D level] [-g groupname|#gid] [-p prompt] [-U user name] [-u user name|#uid] [-g groupname|#gid] [command]
+-usage: sudo [-AbEHknPS] [-r role] [-t type] [-C fd] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid] [-g groupname|#gid] [VAR=value] [-i|-s] [<command>]
+-usage: sudo -e [-AknS] [-r role] [-t type] [-C fd] [-D level] [-g groupname|#gid] [-p prompt] [-u user name|#uid] file ...
+-
+-Options:
+-  -a type       use specified BSD authentication type
+-  -b            run command in the background
+-  -C fd         close all file descriptors >= fd
+-  -E            preserve user environment when executing command
+-  -e            edit files instead of running a command
+-  -g group      execute command as the specified group
+-  -H            set HOME variable to target user's home dir.
+-  -h            display help message and exit
+-  -i [command]  run a login shell as target user
+-  -K            remove timestamp file completely
+-  -k            invalidate timestamp file
+-  -l[l] command list user's available commands
+-  -n            non-interactive mode, will not prompt user
+-  -P            preserve group vector instead of setting to target's
+-  -p prompt     use specified password prompt
+-  -r role       create SELinux security context with specified role
+-  -S            read password from standard input
+-  -s [command]  run a shell as target user
+-  -t type       create SELinux security context with specified role
+-  -U user       when listing, list specified user's privileges
+-  -u user       run command (or edit file) as specified user
+-  -V            display version information and exit
+-  -v            update user's timestamp without running a command
+-  --            stop processing command line arguments
++HOST = "db-prod-01"
++
++VERSION = """\
++Sudo version 1.9.13p3
++Sudoers policy plugin version 1.9.13p3
++Sudoers file grammar version 50
++Sudoers I/O plugin version 1.9.13p3
++Sudoers audit plugin version 1.9.13p3
+ """
+-    )
+-    .strip()
+-    .split("\n")
+-)
++
++# src/sudo_usage.h.in, Debian build (SELinux, no BSD auth, no login classes)
++USAGE = [
++    " -h | -K | -k | -V",
++    " -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]",
++    " -l [-ABkNnS] [-g group] [-h host] [-p prompt] [-U user] [-u user] [command [arg ...]]",
++    " [-ABbEHkNnPS] [-r role] [-t type] [-C num] [-D directory] [-g group] [-h host] [-p prompt]"
++    " [-R directory] [-T timeout] [-u user] [VAR=value] [-i | -s] [command [arg ...]]",
++    " -e [-ABkNnS] [-r role] [-t type] [-C num] [-D directory] [-g group] [-h host] [-p prompt]"
++    " [-R directory] [-T timeout] [-u user] file ...",
++]
++
++HELP_OPTIONS = [
++    ("  -A, --askpass                 ", "use a helper program for password prompting"),
++    ("  -b, --background              ", "run command in the background"),
++    ("  -B, --bell                    ", "ring bell when prompting"),
++    ("  -C, --close-from=num          ", "close all file descriptors >= num"),
++    ("  -D, --chdir=directory         ", "change the working directory before running command"),
++    ("  -E, --preserve-env            ", "preserve user environment when running command"),
++    ("      --preserve-env=list       ", "preserve specific environment variables"),
++    ("  -e, --edit                    ", "edit files instead of running a command"),
++    ("  -g, --group=group             ", "run command as the specified group name or ID"),
++    ("  -H, --set-home                ", "set HOME variable to target user's home dir"),
++    ("  -h, --help                    ", "display help message and exit"),
++    ("  -h, --host=host               ", "run command on host (if supported by plugin)"),
++    ("  -i, --login                   ", "run login shell as the target user; a command may also be specified"),
++    ("  -K, --remove-timestamp        ", "remove timestamp file completely"),
++    ("  -k, --reset-timestamp         ", "invalidate timestamp file"),
++    ("  -l, --list                    ",
++     "list user's privileges or check a specific command; use twice for longer format"),
++    ("  -n, --non-interactive         ", "non-interactive mode, no prompts are used"),
++    ("  -P, --preserve-groups         ", "preserve group vector instead of setting to target's"),
++    ("  -p, --prompt=prompt           ", "use the specified password prompt"),
++    ("  -R, --chroot=directory        ", "change the root directory before running command"),
++    ("  -r, --role=role               ", "create SELinux security context with specified role"),
++    ("  -S, --stdin                   ", "read password from standard input"),
++    ("  -s, --shell                   ", "run shell as the target user; a command may also be specified"),
++    ("  -t, --type=type               ", "create SELinux security context with specified type"),
++    ("  -T, --command-timeout=timeout ", "terminate command after the specified time limit"),
++    ("  -U, --other-user=user         ", "in list mode, display privileges for user"),
++    ("  -u, --user=user               ", "run command (or edit file) as specified user name or ID"),
++    ("  -V, --version                 ", "display version information and exit"),
++    ("  -v, --validate                ", "update user's timestamp without running a command"),
++    ("  --                            ", "stop processing command line arguments"),
++]
++
++SHORT_OPTS = "ABbC:D:Eeg:HhiKklNnPp:R:r:SsT:t:U:u:Vv"
++LONG_OPTS = [
++    "askpass", "background", "bell", "close-from=", "chdir=", "preserve-env", "preserve-env=",
++    "edit", "group=", "set-home", "help", "host=", "login", "remove-timestamp",
++    "reset-timestamp", "list", "non-interactive", "preserve-groups", "prompt=", "chroot=",
++    "role=", "stdin", "shell", "type=", "command-timeout=", "other-user=", "user=",
++    "version", "validate",
++]
++
++SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
++DEFAULTS = "env_reset, mail_badpass, secure_path=" + SECURE_PATH.replace(":", "\\:") + ", use_pty"
++TIMESTAMP_TIMEOUT = 15 * 60
++PASSWD_TRIES = 3
++SUDO_GID = 27
++
++EXCL = "sudo: Only one of the -e, -h, -i, -K, -l, -s, -v or -V options may be specified\n"
++MODE_OPTS = {
++    "-e": "edit", "--edit": "edit", "-h": "help", "--help": "help",
++    "-K": "kill", "--remove-timestamp": "kill", "-v": "validate", "--validate": "validate",
++    "-V": "version", "--version": "version", "-l": "list", "--list": "list",
++}
++
++
++def wrap(line: str, indent: int, cols: int) -> list[str]:
++    """lib/util/lbuf.c sudo_lbuf_println: split on the last blank that fits,
++    or the first one after a word too long to fit; continued lines indented."""
++    if cols <= 0 or len(line) <= cols:
++        return [line]
++    out: list[str] = []
++    cp, have = 0, cols
++    while cp < len(line):
++        need = len(line) - cp
++        ep: int | None = None
++        if need > have:
++            i = line.rfind(" ", cp, cp + have)
++            if i == -1:
++                j = line.find(" ", cp + have)
++                ep = j if j != -1 else None
++            else:
++                ep = i
++            if ep is not None:
++                need = ep - cp
++        out.append(("" if cp == 0 else " " * indent) + line[cp:cp + need])
++        if ep is None:
++            break
++        cp = ep
++        have = cols - indent
++        while cp < len(line) and line[cp] in " \t":
++            cp += 1
++    return out
++
++
++SHELLS = ("bash", "sh", "dash")
++
++
++def as_user(cmdclass: Any, target: dict[str, Any]) -> Any:
++    """The command class, running as ``target``: a command otherwise takes the
++    identity of the shell that started it (HoneyPotCommand.__init__)."""
++
++    class AsUser(cmdclass):  # type: ignore[misc,valid-type]
++        def __init__(self, *args: Any, **kwargs: Any) -> None:
++            super().__init__(*args, **kwargs)
++            self.user = dict(target)
++            self.fs.acting_user = self.user
++
++    AsUser.__name__ = cmdclass.__name__
++    AsUser.__qualname__ = cmdclass.__qualname__
++    return AsUser
++
++
++def in_sudoers(username: str, uid: int, gid: int) -> bool:
++    """Debian /etc/sudoers: root ALL=(ALL:ALL) ALL and %sudo ALL=(ALL:ALL) ALL."""
++    return uid == 0 or SUDO_GID in group_list(username, gid)
+ 
+ 
+ class Command_sudo(HoneyPotCommand):
+     consumes_stdin = True
+ 
+-    def short_help(self) -> None:
+-        for ln in sudo_shorthelp:
+-            self.errorWrite(f"{ln}\n")
+-        self.exit()
+-
+-    def long_help(self) -> None:
+-        for ln in sudo_longhelp:
+-            self.errorWrite(f"{ln}\n")
+-        self.exit()
+-
+-    def version(self) -> None:
+-        self.errorWrite(
+-            """Sudo version 1.8.5p2
+-            Sudoers policy plugin version 1.8.5p2
+-            Sudoers file grammar version 41
+-            Sudoers I/O plugin version 1.8.5p2\n"""
+-        )
+-        self.exit()
++    # -- terminal --------------------------------------------------------
++    def has_tty(self) -> bool:
++        terminal = getattr(self.protocol, "terminal", None)
++        return bool(getattr(terminal, "has_pty", True))
+ 
+-    def start(self) -> None:
+-        start_value = None
+-        parsed_arguments = []
+-        for count in range(0, len(self.args)):
+-            class_found = self.protocol.getCommand(
+-                self.args[count], self.environ.get("PATH", "").split(":"), self.cwd
+-            )
+-            if class_found:
+-                start_value = count
+-                break
+-        if start_value is not None:
+-            for index_2 in range(start_value, len(self.args)):
+-                parsed_arguments.append(self.args[index_2])
++    def cols(self) -> int:
++        """The tty width; 80 when there is none (sudo's default)."""
++        size = getattr(getattr(self.protocol, "user", None), "windowSize", None)
++        if self.has_tty() and size:
++            try:
++                return int(size[1]) or 80
++            except (TypeError, ValueError, IndexError):
++                return 80
++        return 80
++
++    def stdout_is_pipe(self) -> bool:
++        target = getattr(self.pp, "targets", {}).get(1)
++        return bool(target) and target[0] == "pipe"
+ 
++    def usage_lines(self) -> list[str]:
++        lines: list[str] = []
++        for u in USAGE:
++            lines += wrap(f"usage: sudo{u}", len("sudo") + 8, self.cols())
++        return lines
++
++    def usage(self) -> None:
++        for ln in self.usage_lines():
++            self.errorWrite(ln + "\n")
++        self.exit(1)
++
++    def help(self) -> None:
++        out = ["sudo - execute a command as another user", "", *self.usage_lines(), "", "Options:"]
++        for opt, text in HELP_OPTIONS:
++            out += wrap(opt + text, 32, self.cols())
++        self.write("\n".join(out) + "\n")
++        self.exit(0)
++
++    # -- arguments -------------------------------------------------------
++    def start(self) -> None:
++        self.waiting = False
+         try:
+-            optlist, _args = getopt.getopt(
+-                self.args[0:start_value], "bEeHhKknPSVva:C:g:i:l:p:r:s:t:U:u:"
+-            )
+-        except getopt.GetoptError as err:
+-            self.errorWrite("sudo: illegal option -- " + err.opt + "\n")
+-            self.short_help()
++            opts, rest = getopt.getopt(list(self.args), SHORT_OPTS, LONG_OPTS)
++        except getopt.GetoptError as e:
++            if "requires argument" in e.msg:
++                if len(e.opt) == 1:
++                    self.errorWrite(f"sudo: option requires an argument -- '{e.opt}'\n")
++                else:
++                    self.errorWrite(f"sudo: option '--{e.opt}' requires an argument\n")
++            elif len(e.opt) == 1:
++                self.errorWrite(f"sudo: invalid option -- '{e.opt}'\n")
++            else:
++                self.errorWrite(f"sudo: unrecognized option '--{e.opt}'\n")
++            self.usage()
+             return
++        # VAR=value pairs may stand between the options and the command
++        while rest and "=" in rest[0] and rest[0].split("=", 1)[0].isidentifier():
++            rest = rest[1:]
+ 
+-        for o, _a in optlist:
+-            if o in ("-V"):
+-                self.version()
+-                return
+-            elif o in ("-h"):
+-                self.long_help()
+-                return
++        mode: str | None = None
++        self.opt_login = self.opt_shell = self.noninteractive = self.stdin_pw = False
++        ignore_ticket = False
++        runas: str | None = None
++        list_user: str | None = None
++        self.prompt: str | None = None
++        for o, a in opts:
++            if o in MODE_OPTS:
++                m = MODE_OPTS[o]
++                if mode and mode != m:
++                    self.errorWrite(EXCL)
++                    self.usage()
++                    return
++                mode = m
++                if m == "kill":
++                    ignore_ticket = True
++            elif o in ("-k", "--reset-timestamp"):
++                ignore_ticket = True
++            elif o in ("-i", "--login"):
++                self.opt_login = True
++            elif o in ("-s", "--shell"):
++                self.opt_shell = True
++            elif o in ("-n", "--non-interactive"):
++                self.noninteractive = True
++            elif o in ("-S", "--stdin"):
++                self.stdin_pw = True
++            elif o in ("-u", "--user"):
++                runas = a
++            elif o in ("-U", "--other-user"):
++                list_user = a
++            elif o in ("-p", "--prompt"):
++                self.prompt = a
++
++        if mode == "help":
++            self.help()
++            return
++        if mode == "version":
++            self.write(VERSION)
++            self.exit(0)
++            return
++        if mode == "kill" or (mode is None and ignore_ticket and not rest and not (self.opt_login or self.opt_shell)):
++            self.timestamps().pop(self.user["username"], None)  # sudo -K / sudo -k
++            self.exit(0)
++            return
++        mode = mode or "run"
++        if rest and mode == "list":
++            mode = "check"
++        if self.opt_login and self.opt_shell:
++            self.errorWrite("sudo: you may not specify both the -i and -s options\n")
++            self.usage()
++            return
++        if list_user is not None and mode not in ("list", "check"):
++            self.errorWrite("sudo: the -U option may only be used with the -l option\n")
++            self.usage()
++            return
++        if runas is not None and mode not in ("run", "check", "validate", "edit"):
++            self.usage()
++            return
++        if (not rest and mode == "edit") or (rest and mode not in ("run", "edit", "check")):
++            self.usage()
++            return
++        if mode == "run" and not rest and not (self.opt_login or self.opt_shell):
++            self.usage()  # bare "sudo": an implied shell, which sudoers answers with usage
++            return
++        if ignore_ticket:
++            self.timestamps().pop(self.user["username"], None)
++
++        self.mode = mode
++        self.rest = rest
++        self.list_user = list_user
++        self.runas = runas or "root"
++        self.authenticate()
+ 
+-        if len(parsed_arguments) > 0:
+-            cmd = parsed_arguments[0]
+-            cmdclass = self.protocol.getCommand(
+-                cmd, self.environ.get("PATH", "").split(":"), self.cwd
++    # -- authentication --------------------------------------------------
++    def timestamps(self) -> dict[str, float]:
++        ts = getattr(self.protocol, "sudo_timestamps", None)
++        if ts is None:
++            ts = {}
++            self.protocol.sudo_timestamps = ts
++        return ts  # type: ignore[no-any-return]
++
++    def authenticate(self) -> None:
++        self.tries = 0
++        self.stdin_lines: list[str] | None = None
++        if int(self.user.get("uid", 0)) == 0:
++            self.authorized()
++            return
++        last = self.timestamps().get(self.user["username"])
++        if last is not None and time.time() - last < TIMESTAMP_TIMEOUT:
++            self.authorized()
++            return
++        if self.noninteractive:
++            self.errorWrite("sudo: a password is required\n")
++            self.exit(1)
++            return
++        if not self.stdin_pw and not self.has_tty():
++            # src/tgetpass.c: no /dev/tty and no askpass helper
++            self.errorWrite(
++                "sudo: a terminal is required to read the password; either use the -S option "
++                "to read from standard input or configure an askpass helper\n"
++                "sudo: a password is required\n"
+             )
++            self.exit(1)
++            return
++        if self.stdin_pw and self.input_data is not None:
++            self.stdin_lines = self.input_data.decode("utf-8", "replace").split("\n")
++            self.show_prompt()
++            self.check_password(self.stdin_lines.pop(0) if self.stdin_lines else None)
++            return
++        self.show_prompt()
+ 
+-            if cmdclass:
+-                # sudo execs the command in its own place, with sudo's stdin,
+-                # stdout and redirections.
+-                pp = PipeProtocol(
+-                    self.protocol,
+-                    cmdclass,
+-                    parsed_arguments[1:],
+-                    self.input_data,
+-                    self.pp.targets,
+-                    cwd=self.cwd,
+-                    user=self.user,
+-                )
+-                pp.stdin_from_pipe = self.pp.stdin_from_pipe
+-                self.exec_command(pp, cmdclass, *parsed_arguments[1:])
+-            else:
+-                self.short_help()
++    def show_prompt(self) -> None:
++        prompt = self.prompt if self.prompt is not None else "[sudo] password for %p: "
++        name = self.user["username"]
++        for k, v in (("%p", name), ("%u", name), ("%H", HOST), ("%h", HOST), ("%U", self.runas)):
++            prompt = prompt.replace(k, v)
++        self.errorWrite(prompt.replace("%%", "%"))
++        self.waiting = True
++        if not self.stdin_pw:
++            self.protocol.password_input = True
++
++    def lineReceived(self, line: str) -> None:
++        if not self.waiting:
++            return
++        self.waiting = False
++        self.protocol.password_input = False
++        self.check_password(line)
++
++    def eofReceived(self) -> None:
++        if self.waiting:
++            self.waiting = False
++            self.protocol.password_input = False
++            self.check_password(None)
++
++    def check_password(self, password: str | None) -> None:
++        if password is None:
++            self.errorWrite("sudo: no password was provided\nsudo: a password is required\n")
++            self.exit(1)
++            return
++        # the typed password is logged as stdin, not as a command
++        self.protocol.events.dispatch(
++            "cowrie.command.input", "INPUT (%(realm)s): %(input)s", realm="sudo", input=password,
++        )
++        src_ip = str(getattr(self.protocol, "clientIP", "0.0.0.0"))
++        if UserDB().checklogin(self.user["username"].encode(), password.encode(), src_ip):
++            self.timestamps()[self.user["username"]] = time.time()
++            self.authorized()
++            return
++        self.tries += 1
++        # pam_unix reports a failure after about 2 s
++        self.callLater(random.uniform(1.6, 2.6), self.failed)
++
++    def failed(self) -> None:
++        if self.tries >= PASSWD_TRIES:
++            self.errorWrite(f"sudo: {self.tries} incorrect password attempts\n")
++            self.exit(1)
++            return
++        self.errorWrite("Sorry, try again.\n")
++        self.show_prompt()
++        if self.stdin_lines is not None:
++            self.waiting = False
++            self.check_password(self.stdin_lines.pop(0) if self.stdin_lines else None)
++
++    # -- after authentication -------------------------------------------
++    def authorized(self) -> None:
++        name = self.user["username"]
++        uid = int(self.user.get("uid", 0))
++        if not in_sudoers(name, uid, int(self.user.get("gid", uid))):
++            # logging.c log_denial(); this host has no mailer, so no "reported" line
++            self.errorWrite(f"{name} is not in the sudoers file.\n")
++            self.exit(1)
++            return
++        target = lookup_user(self.runas[1:] if self.runas.startswith("#") else self.runas)
++        if target is None:
++            self.errorWrite(f"sudo: unknown user {self.runas}\n")
++            self.exit(1)
++            return
++        self.target = {
++            "uid": int(target["pw_uid"]),
++            "gid": int(target["pw_gid"]),
++            "username": target["pw_name"],
++            "home": target["pw_dir"],
++            "shell": target.get("pw_shell", "/bin/bash"),
++        }
++        if self.mode == "validate":
++            self.exit(0)
++        elif self.mode == "list":
++            self.show_list()
++        elif self.mode == "check":
++            path = self.find(self.rest[0])
++            if path is not None:
++                self.write(" ".join([path, *self.rest[1:]]) + "\n")
++            self.exit(0 if path else 1)
++        elif self.mode == "edit":
++            self.errorWrite("sudo: sudoedit is not supported on this host\n")
++            self.exit(1)
++        elif self.opt_login or self.opt_shell:
++            self.run_shell()
++        else:
++            self.run_command()
++
++    def show_list(self) -> None:
++        who = self.list_user or self.user["username"]
++        e = lookup_user(who)
++        if e is None:
++            self.errorWrite(f"sudo: unknown user {who}\n")
++            self.exit(1)
++            return
++        name = e["pw_name"]
++        if not in_sudoers(name, int(e["pw_uid"]), int(e["pw_gid"])):
++            self.write(f"User {name} is not allowed to run sudo on {HOST}.\n")
++            self.exit(0)
++            return
++        # parse.c display_privs(): no wrapping when stdout is a pipe
++        cols = 0 if self.stdout_is_pipe() else self.cols()
++        out = [f"Matching Defaults entries for {name} on {HOST}:"]
++        out += wrap("    " + DEFAULTS, 4, cols)
++        out += ["", f"User {name} may run the following commands on {HOST}:"]
++        out += wrap("    (ALL : ALL) ALL", 8, cols)
++        self.write("\n".join(out) + "\n")
++        self.exit(0)
++
++    def find(self, cmd: str) -> str | None:
++        """The command's path in secure_path, as sudo resolves it."""
++        if "/" in cmd:
++            path = self.fs.resolve_path(cmd, self.cwd)
++            if self.fs.exists(path):
++                return path
+         else:
+-            self.short_help()
++            for d in SECURE_PATH.split(":"):
++                if self.fs.exists(f"{d}/{cmd}"):
++                    return f"{d}/{cmd}"
++        if self.protocol.getCommand(cmd, SECURE_PATH.split(":"), self.cwd):
++            return cmd if "/" in cmd else f"/usr/bin/{cmd}"
++        self.errorWrite(f"sudo: {cmd}: command not found\n")
++        return None
++
++    def run_command(self) -> None:
++        cmd = self.rest[0]
++        if cmd.rsplit("/", 1)[-1] in SHELLS:
++            # sudo bash [-c command]: the target user's shell, as with -s
++            args = self.rest[1:]
++            if args[:1] == ["-c"] and len(args) > 1:
++                self.rest = [args[1]]
++                self.run_shell()
++                return
++            if not args:
++                self.rest = []
++                self.run_shell()
++                return
++        if self.find(cmd) is None:
++            self.exit(1)
++            return
++        cmdclass = self.protocol.getCommand(cmd, SECURE_PATH.split(":"), self.cwd)
++        if not cmdclass:
++            self.errorWrite(f"sudo: {cmd}: command not found\n")
++            self.exit(1)
++            return
++        # sudo execs the command in its own place, with sudo's stdin, stdout
++        # and redirections, as the target user.
++        pp = PipeProtocol(
++            self.protocol, cmdclass, self.rest[1:], self.input_data, self.pp.targets,
++            cwd=self.cwd, user=dict(self.target),
++        )
++        pp.stdin_from_pipe = self.pp.stdin_from_pipe
++        self.exec_command(pp, as_user(cmdclass, self.target), *self.rest[1:])
++
++    def run_shell(self) -> None:
++        """-i / -s: the target user's shell; with a command, shell -c command."""
++        shell = HoneyPotShell(self.protocol, interactive=not self.rest, ppid=self.pid)
++        shell.user = dict(self.target)
++        # sudo -i runs a login shell ("-bash"); sudo -s and sudo bash do not
++        shell.name = "-bash" if self.opt_login else "bash"
++        shell.environ = dict(self.environ)
++        shell.environ.update({
++            "HOME": self.target["home"], "USER": self.target["username"],
++            "LOGNAME": self.target["username"], "SHELL": self.target["shell"],
++            "PATH": SECURE_PATH, "SUDO_USER": self.user["username"],
++            "SUDO_UID": str(self.user.get("uid", 0)), "SUDO_GID": str(self.user.get("gid", 0)),
++        })
++        if self.opt_login:
++            home = self.target["home"]
++            shell.cwd = home if self.protocol.fs.exists(home) else "/"
++        self.protocol.cmdstack.append(shell)
++        if self.rest:
++            shell.lineReceived(" ".join(self.rest))
++            self.exit_code = shell.last_exit_code
++            self.exit()
++            return
++        self.protocol.cmdstack.remove(self)
++        shell.showPrompt()
+ 
+ 
+ commands["sudo"] = Command_sudo
++commands["/usr/bin/sudo"] = Command_sudo
+diff --git a/src/cowrie/test/test_privilege.py b/src/cowrie/test/test_privilege.py
+new file mode 100644
+index 00000000..27e679ef
+--- /dev/null
++++ b/src/cowrie/test/test_privilege.py
+@@ -0,0 +1,150 @@
++# SPDX-License-Identifier: BSD-3-Clause
++
++# ABOUTME: Tests for id/groups (GNU coreutils 9.1) and sudo 1.9.13 (Debian 12):
++# ABOUTME: options, supplementary groups, password prompt, sudoers check, -l.
++
++from __future__ import annotations
++
++import os
++import unittest
++
++from cowrie.commands.sudo import DEFAULTS, wrap
++from cowrie.shell.protocol import HoneyPotInteractiveProtocol
++from cowrie.test.fake_server import FakeAvatar, FakeServer
++from cowrie.test.fake_transport import FakeTransport
++
++os.environ["COWRIE_HONEYPOT_DATA_PATH"] = "data"
++os.environ["COWRIE_SHELL_FILESYSTEM"] = "src/cowrie/data/fs.pickle"
++
++ROOT_PROMPT = b"root@unitTest:~# "
++PHIL_PROMPT = b"phil@unitTest:~$ "
++
++
++class FakePhilAvatar(FakeAvatar):
++    def __init__(self, server):
++        super().__init__(server)
++        self.uid = 1000
++        self.gid = 1000
++        self.home = "/home/phil"
++        self.username = "phil"
++        self.environ.update({"LOGNAME": "phil", "USER": "phil", "HOME": "/home/phil"})
++
++
++class _Base(unittest.TestCase):
++    avatar = FakeAvatar
++
++    def setUp(self) -> None:
++        self.proto = HoneyPotInteractiveProtocol(self.avatar(FakeServer()))
++        self.tr = FakeTransport("", "31337")
++        self.proto.makeConnection(self.tr)
++        self.tr.clear()
++
++    def tearDown(self) -> None:
++        self.proto.connectionLost()
++
++    def run_cmd(self, line: bytes) -> bytes:
++        self.tr.clear()
++        self.proto.lineReceived(line + b"\n")
++        return self.tr.value()
++
++
++class IdTests(_Base):
++    def test_options(self) -> None:
++        self.assertEqual(self.run_cmd(b"id -u"), b"0\n" + ROOT_PROMPT)
++        self.assertEqual(self.run_cmd(b"id -un"), b"root\n" + ROOT_PROMPT)
++        self.assertEqual(self.run_cmd(b"id -gn"), b"root\n" + ROOT_PROMPT)
++        self.assertEqual(self.run_cmd(b"id -G"), b"0\n" + ROOT_PROMPT)
++
++    def test_other_user_and_supplementary_groups(self) -> None:
++        out = self.run_cmd(b"id phil")
++        self.assertTrue(out.startswith(b"uid=1000(phil) gid=1000(phil) groups=1000(phil),24(cdrom)"), out)
++        self.assertEqual(self.run_cmd(b"id -un 0"), b"root\n" + ROOT_PROMPT)
++
++    def test_errors(self) -> None:
++        self.assertEqual(self.run_cmd(b"id nosuch"), "id: ‘nosuch’: no such user\n".encode() + ROOT_PROMPT)
++        self.assertEqual(
++            self.run_cmd(b"id -n"), b"id: cannot print only names or real IDs in default format\n" + ROOT_PROMPT
++        )
++        self.assertEqual(self.run_cmd(b"id -ug"), b'id: cannot print "only" of more than one choice\n' + ROOT_PROMPT)
++
++    def test_groups(self) -> None:
++        self.assertEqual(self.run_cmd(b"groups"), b"root\n" + ROOT_PROMPT)
++        self.assertTrue(self.run_cmd(b"groups phil").startswith(b"phil : phil cdrom floppy"))
++
++
++class SudoAsRootTests(_Base):
++    def test_runs_command(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo id -u"), b"0\n" + ROOT_PROMPT)
++
++    def test_version(self) -> None:
++        self.assertTrue(self.run_cmd(b"sudo -V").startswith(b"Sudo version 1.9.13p3\n"))
++
++    def test_bare_sudo_is_usage(self) -> None:
++        self.assertTrue(self.run_cmd(b"sudo").startswith(b"usage: sudo -h | -K | -k | -V\n"))
++
++    def test_list(self) -> None:
++        out = self.run_cmd(b"sudo -l")
++        self.assertIn(b"Matching Defaults entries for root on db-prod-01:\n    env_reset, mail_badpass,\n", out)
++        self.assertIn(b"User root may run the following commands on db-prod-01:\n    (ALL : ALL) ALL\n", out)
++
++    def test_run_as_other_user(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo -u phil whoami"), b"phil\n" + ROOT_PROMPT)
++
++    def test_shell_identity_unchanged_after_sudo(self) -> None:
++        self.run_cmd(b"sudo -u phil whoami")
++        self.assertEqual(self.run_cmd(b"whoami"), b"root\n" + ROOT_PROMPT)
++
++    def test_sudo_bash_c(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo -u phil bash -c whoami"), b"phil\n" + ROOT_PROMPT)
++
++    def test_exit_notice(self) -> None:
++        self.run_cmd(b"sudo -s")
++        self.assertEqual(self.run_cmd(b"exit"), b"exit\n" + ROOT_PROMPT)
++        self.run_cmd(b"sudo -i")
++        self.assertEqual(self.run_cmd(b"exit"), b"logout\n" + ROOT_PROMPT)
++
++    def test_command_not_found(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo nosuchcmd"), b"sudo: nosuchcmd: command not found\n" + ROOT_PROMPT)
++
++    def test_exclusive_modes(self) -> None:
++        out = self.run_cmd(b"sudo -l -v")
++        self.assertTrue(out.startswith(b"sudo: Only one of the -e, -h, -i, -K, -l, -s, -v or -V options"))
++
++
++class SudoNonRootTests(_Base):
++    avatar = FakePhilAvatar
++
++    def test_prompt_then_not_in_sudoers(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo id"), b"[sudo] password for phil: ")
++        out = self.run_cmd(b"secret")  # the test userdb accepts any password
++        self.assertEqual(out, b"phil is not in the sudoers file.\n" + PHIL_PROMPT)
++
++    def test_noninteractive(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo -n id"), b"sudo: a password is required\n" + PHIL_PROMPT)
++
++    def test_no_terminal(self) -> None:
++        self.proto.terminal.has_pty = False
++        out = self.run_cmd(b"sudo id")
++        self.assertIn(b"sudo: a terminal is required to read the password", out)
++        self.assertIn(b"sudo: a password is required\n", out)
++
++    def test_list_other_user_not_allowed(self) -> None:
++        self.assertEqual(self.run_cmd(b"sudo -l"), b"[sudo] password for phil: ")
++
++
++class WrapTests(unittest.TestCase):
++    def test_sudo_l_layout_at_80_columns(self) -> None:
++        # the layout of a real sudo -l on an 80-column terminal
++        self.assertEqual(
++            wrap("    " + DEFAULTS, 4, 80),
++            [
++                "    env_reset, mail_badpass,",
++                "    secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin,",
++                "    use_pty",
++            ],
++        )
++        self.assertEqual(wrap("    " + DEFAULTS, 4, 0), ["    " + DEFAULTS])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/cowrie/test/test_su.py b/src/cowrie/test/test_su.py
+index fd86233a..78151283 100644
+--- a/src/cowrie/test/test_su.py
++++ b/src/cowrie/test/test_su.py
+@@ -88,7 +88,7 @@ class SuCommandTests(unittest.TestCase):
+         self.proto.lineReceived(b"su -c id phil\n")
+         self.assertEqual(
+             self.tr.value(),
+-            b"uid=1000(phil) gid=1000(phil) groups=1000(phil)\n" + ROOT_PROMPT,
++            b"uid=1000(phil) gid=1000(phil) groups=1000(phil),24(cdrom),25(floppy),29(audio),30(dip),44(video),46(plugdev)\n" + ROOT_PROMPT,
+         )
+ 
+     def test_su_nonexistent_user(self) -> None:
+@@ -119,7 +119,7 @@ class SuCommandTests(unittest.TestCase):
+         self.proto.lineReceived(b"id\n")
+         self.assertEqual(
+             self.tr.value(),
+-            b"uid=1000(phil) gid=1000(phil) groups=1000(phil)\n" + PHIL_PROMPT,
++            b"uid=1000(phil) gid=1000(phil) groups=1000(phil),24(cdrom),25(floppy),29(audio),30(dip),44(video),46(plugdev)\n" + PHIL_PROMPT,
+         )
+ 
+     def test_su_login_shell(self) -> None:
