@@ -57,9 +57,14 @@ python3 src/bot/bot.py --help
 GEMINI_API_KEY=... python3 src/ajan/ajan.py --model gemini-3.5-flash-lite --oturum 5   # only against 127.0.0.1:2222
 ```
 
+## Post-freeze test (frozen thresholds, flow v1)
+All 28 agent sessions from five models (three unseen, two non-Google) were caught: 28/28 lenient,
+15/28 strict. Flow v2 decided 59 of 65 new agent sessions as LLM agent. None of the 31 post-freeze
+bot sessions (C, D, G) was decided as an agent or a human. Details in `data/README.md`.
+
 ## Reproducing the benchmark
 ```bash
-bash benchmarks/reproduce.sh     # tables, statistics (out/results.txt) and figures
+bash benchmarks/reproduce.sh     # calibration + post-freeze tables (out/results.txt, out/test_results.txt), figures
 PYTHONPATH=src/ayristirici python3 -m unittest discover -s tests   # 49 unit tests
 ```
 
@@ -71,7 +76,7 @@ src/ayristirici/      parser, rule flows v1 and v3, threshold selection (stdlib 
 src/bot/, src/ajan/   session generators (bot, LLM agent, task prompts)
 tests/                unit tests + Cowrie patch test logs
 benchmarks/           frozen thresholds, result script, figure script and data
-data/                 IP-masked per-session features and labels
+data/                 IP-masked per-session features, labels and decisions (366 sessions)
 docs/                 figures, installation notes
 ```
 

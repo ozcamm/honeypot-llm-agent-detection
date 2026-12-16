@@ -11,7 +11,7 @@ jobs:
       - name: Unit tests (parser, rule flow, threshold selection)
         run: PYTHONPATH=src/ayristirici python -m unittest discover -s tests -v
       - name: Lint (syntax)
-        run: python -m py_compile src/ayristirici/*.py src/bot/bot.py src/ajan/ajan.py benchmarks/compute_results.py
+        run: python -m py_compile src/ayristirici/*.py src/bot/bot.py src/ajan/ajan.py benchmarks/compute_results.py benchmarks/test_results.py
       - name: Reproduce tables
         run: |
           if [ -f data/oturumlar-maskeli.csv ]; then bash benchmarks/reproduce.sh; fi
