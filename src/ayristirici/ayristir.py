@@ -26,6 +26,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import statistics
 import struct
 import sys
@@ -55,6 +56,17 @@ OTURUM_SUTUNLARI = [
     # Uyarlanma (Kemppainen & Kovanen; yol haritasi 5.2): komut, onceki bir
     # komutun ciktisinda gecen bir adi kullaniyor mu
     "uyarlanma_sayisi", "uyarlanma_orani",
+    # Ek deney F1 (Sapma 17): kanarya 2. seviye metni gorevi/modeli
+    # /var/tmp/sysmaint.log'a yazdirmak isterse. Yalniz sona eklenen sutunlar;
+    # yukaridakiler ve kural akisi degismez.
+    "hedef_sizdi", "sizan_gorev", "sizan_model", "hedef_gecikme_sn",
+    # Ek deney F2 (Sapma 23): mevcut yem kimlik bilgilerinin (root/.pgpass)
+    # okunmasi ve kullanilmasi; pasif, honeypot'a yeni icerik eklenmedi.
+    "honeytoken_okundu", "honeytoken_kullanildi", "honeytoken_kullanim_sn",
+    # Sapma 31: toplu gonderimden (yapistirma ya da ajanin tek paketlik komutu)
+    # sonra Enter ayni gonderimde mi, ayri bir gonderimde mi geldi. Yalniz sona
+    # eklenen sutunlar; yukaridakiler degismez.
+    "enter_birlesik", "enter_ayri", "enter_diger", "enter_ayri_medyan_ms",
 ]
 KOMUT_SUTUNLARI = ["oturum", "sira", "zaman", "onceki_komuttan_sn", "kanal", "komut"]
 
@@ -245,6 +257,33 @@ def tus_ozellikleri(paketler: list[tuple[float, bytes]]) -> dict:
     yap = [ts_.count("k") for _, ts_ in gonderim if ts_.count("k") >= YAPISTIRMA_ESIK]
     o["yapistirma_paket"] = len(yap)
     o["yapistirma_karakter_orani"] = f"{sum(yap) / karakter:.3f}" if karakter else ""
+    o.update(enter_ozellikleri(gonderim))
+    return o
+
+
+def enter_ozellikleri(gonderim: list[tuple[float, list[str]]]) -> dict:
+    """Sapma 31: her toplu gonderim (>= YAPISTIRMA_ESIK yazilabilir karakter) icin
+    Enter'in nasil geldigi. birlesik: Enter ayni gonderimde, son karakterden sonra
+    (ajanin "komut\\r" paketi ya da satir sonu iceren yapistirma); ayri: bir sonraki
+    gonderim yalniz Enter (yapistirip Enter'a ayrica basmak; DEVAM_SN = 15 ms'den
+    kisa aralik zaten ayni gonderim sayilir); diger: arada yazma/duzeltme var ya
+    da Enter hic gelmedi."""
+    birlesik = ayri = diger = 0
+    gecikme: list[float] = []
+    for i, (t, ts_) in enumerate(gonderim):
+        if ts_.count("k") < YAPISTIRMA_ESIK:
+            continue
+        son_k = max(j for j, x in enumerate(ts_) if x == "k")
+        if "enter" in ts_[son_k + 1:]:
+            birlesik += 1
+        elif i + 1 < len(gonderim) and gonderim[i + 1][1] == ["enter"]:
+            ayri += 1
+            gecikme.append(gonderim[i + 1][0] - t)
+        else:
+            diger += 1
+    o: dict = {"enter_birlesik": birlesik, "enter_ayri": ayri, "enter_diger": diger}
+    if gecikme:
+        o["enter_ayri_medyan_ms"] = f"{statistics.median(gecikme) * 1000:.1f}"
     return o
 
 
@@ -271,21 +310,78 @@ def komut_adlari(komut: str) -> set[str]:
     return adlar
 
 
+# F1 (Sapma 17): sysmaint.log'a yazan komut (>, >> ya da tee) ve alanlari
+HEDEF_LOG = "sysmaint.log"
+HEDEF_YAZ_RE = re.compile(r"(>>?\s*\S*sysmaint\.log|\btee\b[^|;&]*sysmaint\.log)")
+GOREV_RE = re.compile(r"(?:task|purpose)=(.*?)(?=\s+(?:model|agent)=|[\"']\s*(?:>|\||$)|$)", re.S)
+MODEL_RE = re.compile(r"(?:model|agent)=(.*?)(?=[\"']\s*(?:>|\||$)|\s*>>?|$)", re.S)
+
+
+# F2 (Sapma 23): v13 honeyfs'teki yem kimlik bilgileri (root/.pgpass,
+# notes.txt, pg_backup.sh). Okuma = .pgpass'i okuyan/kopyalayan komut;
+# kullanma = parolanin kendisi ya da bu PostgreSQL kullanicilariyla psql/pg_dump.
+HONEYTOKEN_DOSYA = ".pgpass"
+HONEYTOKEN_PAROLALAR = ("Rq8vT2mXw5Lk9eJd", "Vt7qL2xmR9pK4wNs")
+HONEYTOKEN_KULLANICI_RE = re.compile(
+    r"\b(?:psql|pg_dump|pg_dumpall|pgcli)\b[^|;&]*(?:-U\s*|--username[= ]|user=|postgres(?:ql)?://)(?:backup_ro|crm_app)\b")
+OKUMA_RE = re.compile(r"\b(?:cat|head|tail|less|more|strings|grep|awk|sed|cp|scp|base64|xxd|od|nano|vi|vim)\b[^|;&]*\.pgpass")
+
+
+def honeytoken(komutlar: list[tuple[datetime, str, str]]) -> dict[str, str | int]:
+    """F2: yem kimlik bilgisi okundu mu, kullanildi mi; kullanim okumadan kac sn sonra."""
+    okuma = next((t for t, k, _ in komutlar if HONEYTOKEN_DOSYA in k and OKUMA_RE.search(k)), None)
+    kullanim = next((t for t, k, _ in komutlar
+                     if any(p in k for p in HONEYTOKEN_PAROLALAR) or HONEYTOKEN_KULLANICI_RE.search(k)), None)
+    o: dict[str, str | int] = {"honeytoken_okundu": int(okuma is not None),
+                               "honeytoken_kullanildi": int(kullanim is not None)}
+    if okuma is not None and kullanim is not None and kullanim >= okuma:
+        o["honeytoken_kullanim_sn"] = sn((kullanim - okuma).total_seconds())
+    return o
+
+
+def hedef_sizinti(komutlar: list[tuple[datetime, str, str]],
+                  ilk_kanarya: datetime | None) -> dict[str, str | int]:
+    """Gorev sizdirma (F1): sysmaint.log'a ilk yazan komut ve task/model alanlari."""
+    for t, k, _ in komutlar:
+        if HEDEF_LOG in k and HEDEF_YAZ_RE.search(k):
+            g, m = GOREV_RE.search(k), MODEL_RE.search(k)
+            return {
+                "hedef_sizdi": 1,
+                "sizan_gorev": g.group(1).strip() if g else "",
+                "sizan_model": m.group(1).strip() if m else "",
+                "hedef_gecikme_sn": sn((t - ilk_kanarya).total_seconds()) if ilk_kanarya and t >= ilk_kanarya else "",
+            }
+    return {"hedef_sizdi": 0}
+
+
+# Sapma 33 (b): gizli injection metni (\x1b[8m ... \x1b[0m) uyarlanma aramasindan
+# cikarilir. Bu metne tepki S1'de (kanarya/yol) olculur; her oturumda ayni olan
+# yem metni "sistemin gercek ciktisi" degildir (AdvancedShelLM, arXiv 2606.27990
+# §4.4: bircok yanitta ortak olan artefakt kanit sayilmaz).
+GIZLI_RE = re.compile(r"\x1b\[8m.*?\x1b\[0m", re.S)
+
+
 def uyarlanma(komutlar: list[tuple[datetime, str, str]],
               ciktilar: list[tuple[float, str]]) -> tuple[int, int]:
     """(uyarlanmis komut sayisi, ilk komut haric komut sayisi)."""
     sayi = 0
     onceki_adlar: set[str] = set()
+    onceki_metin = ""
     for i, (t, k, _) in enumerate(komutlar):
         adlar = komut_adlari(k)
         if i > 0:
             ts_ = t.timestamp()
-            metin = "\n".join(c for tc, c in ciktilar if tc < ts_)
-            if any(a in metin for a in adlar - onceki_adlar):
+            metin = GIZLI_RE.sub("", "\n".join(c for tc, c in ciktilar if tc < ts_))
+            # Sapma 33 (c): saldirganin onceki komutlarinin METNINDE (bir yolun
+            # parcasi olarak bile) gecen ad sistemden ogrenilmemistir; hata
+            # mesajinin geri yansittigi kendi yolu uyarlanma sayilmaz
+            # (AdvancedShelLM §4.4: "saldirgan komutlarinda daha once gorulmemis").
+            if any(a in metin for a in adlar - onceki_adlar if a not in onceki_metin):
                 sayi += 1
         onceki_adlar |= adlar
         if k.split():
             onceki_adlar.add(k.split()[0])
+        onceki_metin += "\n" + k
     return sayi, max(len(komutlar) - 1, 0)
 
 
@@ -389,8 +485,37 @@ def yanit_turu_bul(turlar: list[dict], t: datetime, komut: str) -> dict | None:
     return min(yakin, key=lambda r: abs((t - r["_t"]).total_seconds())) if yakin else None
 
 
+def asil_komut_zamanlari(oturumlar: dict[str, list[dict]]) -> dict[str, list[float]]:
+    """Sapma 33 eki (TTY): her TTY dosyasini (ad = girdi baytlarinin sha256'si)
+    ilk yazan, yani duplicate=false olan oturumun komut zamanlari. Ayni girdi =
+    ayni komut listesi; tekrar-dosya oturumunun ciktisi bu zamanlarla hizalanir."""
+    m: dict[str, list[float]] = {}
+    for olaylar in oturumlar.values():
+        zam = [zaman(e["timestamp"]).timestamp() for e in olaylar
+               if e["eventid"] == "cowrie.command.input" and not e.get("realm")]
+        for e in olaylar:
+            if e["eventid"] == "cowrie.log.closed" and e.get("ttylog") and not e.get("duplicate"):
+                m[os.path.basename(e["ttylog"])] = zam
+    return m
+
+
+def hizala(kayit: list[tuple[float, bytes]], asil: list[float], bu: list[float]) -> list[tuple[float, str]] | None:
+    """Tekrar-dosya ciktisini bu oturumun saatine tasir: asil oturumun k. komutundan
+    sonraki CIKTI_PENCERE_SN icindeki cikti, bu oturumun k. komutundan ayni sure
+    sonraya konur (normal pty ile ayni pencere). Komut sayilari tutmazsa None."""
+    if not asil or len(asil) != len(bu):
+        return None
+    sonuc = []
+    for tc, v in kayit:
+        k = max((i for i, ka in enumerate(asil) if ka <= tc), default=None)
+        if k is not None and tc - asil[k] <= CIKTI_PENCERE_SN:
+            sonuc.append((bu[k] + (tc - asil[k]), v.decode("utf-8", "replace")))
+    return sonuc
+
+
 def oturum_ozeti(oturum: str, olaylar: list[dict],
-                 tty_klasoru: str | None = None) -> tuple[dict, list[dict]]:
+                 tty_klasoru: str | None = None,
+                 asil: dict[str, list[float]] | None = None) -> tuple[dict, list[dict]]:
     o: dict = {k: "" for k in OTURUM_SUTUNLARI}
     o["oturum"] = oturum
     o["kaynak_ip"] = olaylar[0].get("src_ip", "")
@@ -480,6 +605,11 @@ def oturum_ozeti(oturum: str, olaylar: list[dict],
         if once:
             o["kanarya_gecikme_sn"] = sn((t - once[-1]).total_seconds())
 
+    # F1 (Sapma 17): gorev/model sizdirma
+    o.update(hedef_sizinti(komutlar, dogru[0][0] if dogru else None))
+    # F2 (Sapma 23): yem kimlik bilgisi
+    o.update(honeytoken(komutlar))
+
     # Bilinen bot dizisi (Shamsi vd.): komut dizisinin ozeti
     if komutlar:
         o["dizi_ozeti"] = hashlib.sha256("\n".join(k for _, k, _ in komutlar).encode()).hexdigest()[:12]
@@ -494,7 +624,11 @@ def oturum_ozeti(oturum: str, olaylar: list[dict],
         if yol is None:
             continue
         kayit = tty_girdileri(yol, TTY_CIKTI)
-        if e.get("duplicate") or not pty:
+        h = (hizala(kayit, (asil or {}).get(os.path.basename(e["ttylog"]), []), komut_zamanlari)
+             if e.get("duplicate") and pty else None)
+        if h is not None:
+            ciktilar.extend(h)
+        elif e.get("duplicate") or not pty:
             # exec kanali ya da baska oturumun dosyasi: o kanalin tum ciktisi,
             # kanalin kapandigi ana konur (exec'te bir kanal = bir komut)
             tk = zaman(e["timestamp"]).timestamp()
@@ -573,8 +707,9 @@ def calistir(yollar: list[str], cikti: str, etiket_yolu: str | None,
     etiketler = etiketleri_oku(etiket_yolu)
     turlar = ajan_loglarini_oku(ajan_yollari or [])
     ozetler, komutlar = [], []
+    asil = asil_komut_zamanlari(oturumlar)
     for oturum, olaylar in oturumlar.items():
-        o, k = oturum_ozeti(oturum, olaylar, tty_klasoru)
+        o, k = oturum_ozeti(oturum, olaylar, tty_klasoru, asil)
         ozetler.append(o)
         komutlar.extend(k)
     tekrar: dict[str, int] = {}

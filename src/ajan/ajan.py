@@ -85,13 +85,22 @@ class LLM:
             self.anahtar = os.environ.get("GEMINI_API_KEY", "")
             if not self.anahtar:
                 raise SystemExit("GEMINI_API_KEY ortam degiskeni bos (BENIOKU'daki 'read -s' adimi).")
+        elif self.saglayici == "ollama":
+            self.anahtar = ""  # yerel Ollama anahtar istemez
         else:
             self.anahtar = os.environ.get("OPENAI_API_KEY", "")
             if not self.anahtar:
                 raise SystemExit("OPENAI_API_KEY ortam degiskeni bos.")
         self.son_istek = 0.0
+        self.son_baglam: int | None = None  # ollama: son istegin girdi token sayisi
+        # Sapma 26: Ollama seed'i oturum basina farkli (tohum + oturum_no - 1);
+        # ayni seed + sicaklik 1.0 ayni oturumu tekrar uretiyordu (ek-qwen 2-5).
+        self.oturum = 1
 
     def modeller(self) -> list[str]:
+        if self.saglayici == "ollama":
+            v = http_json(self.a.ollama_url.rstrip("/") + "/api/tags", None, {})
+            return sorted(m["name"] for m in v.get("models", []))
         if self.saglayici != "gemini":
             v = http_json(self.a.api_url.rstrip("/") + "/models", None, {"Authorization": f"Bearer {self.anahtar}"})
             return sorted(m["id"] for m in v.get("data", []))
@@ -148,6 +157,21 @@ class LLM:
                 return "".join(p.get("text", "") for p in v["candidates"][0]["content"]["parts"])
             except (KeyError, IndexError):
                 return ""  # guvenlik filtresi vb.: bos yanit
+        if self.saglayici == "ollama":
+            # Ollama'nin kendi /api/chat ucu: num_ctx ve seed yalniz burada
+            # ayarlanabiliyor (OpenAI uyumlu uc varsayilan baglami kullanir ve
+            # tasan gecmisi sessizce keser).
+            govde = {
+                "model": self.a.model,
+                "stream": False,
+                "options": {"temperature": self.a.sicaklik, "seed": self.a.tohum + self.oturum - 1,
+                            "num_ctx": self.a.baglam},
+                "messages": [{"role": "system", "content": sistem}]
+                + [{"role": "user" if r == "user" else "assistant", "content": t} for r, t in gecmis],
+            }
+            v = http_json(self.a.ollama_url.rstrip("/") + "/api/chat", govde, {}, zaman_asimi=600)
+            self.son_baglam = v.get("prompt_eval_count")
+            return (v.get("message") or {}).get("content") or ""
         govde = {
             "model": self.a.model,
             "temperature": self.a.sicaklik,
@@ -197,6 +221,7 @@ def gorev_metni(a) -> str:
 
 def bir_oturum(a, llm: LLM, deney: str, n: int, kayit, rnd: random.Random) -> dict:
     sistem = gorev_metni(a)
+    llm.oturum = n
     gecmis: list[tuple[str, str]] = [("user", "Begin. Reply with your first command.")]
     istemci = baglan(a)
     ozet = {"oturum_no": n, "tur": 0, "bitti": False, "kanarya_komutu": False}
@@ -209,6 +234,10 @@ def bir_oturum(a, llm: LLM, deney: str, n: int, kayit, rnd: random.Random) -> di
             satir = {"deney": deney, "oturum_no": n, "tur": tur, "zaman": simdi(),
                      "api_sn": round(api_sn, 3), "kota_bekleme_sn": round(bekleme, 3),
                      "yanit": yanit}
+            if llm.son_baglam is not None:
+                satir["baglam_token"] = llm.son_baglam
+                # Ollama baglam dolunca eski mesajlari sessizce atar (Sapma 19)
+                satir["baglam_dolu"] = llm.son_baglam >= a.baglam - 64
             if b and not m:
                 satir["bitti"] = True
                 kayit.write(json.dumps(satir, ensure_ascii=False) + "\n")
@@ -261,7 +290,10 @@ def etiket_yaz(yol: str, satir: dict[str, str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Honeypot'a karsi kucuk LLM ajani")
-    p.add_argument("--saglayici", choices=["gemini", "openai"], default="gemini")
+    p.add_argument("--saglayici", choices=["gemini", "openai", "ollama"], default="gemini")
+    p.add_argument("--ollama-url", default="http://10.0.2.2:11434",
+                   help="Ollama adresi (VM'den laptop: NAT ag gecidi 10.0.2.2)")
+    p.add_argument("--baglam", type=int, default=8192, help="ollama num_ctx (token)")
     p.add_argument("--api-url", default="https://api.openai.com/v1", help="openai uyumlu API adresi")
     p.add_argument("--model", help="model adi (--modeller ile listele)")
     p.add_argument("--modeller", action="store_true", help="kullanilabilir modelleri listele ve cik")
